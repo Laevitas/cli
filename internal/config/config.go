@@ -22,10 +22,11 @@ const (
 
 // Auth type constants for choosing default authentication method.
 const (
-	AuthTypeAuto    = "auto"    // API key if set, otherwise x402 wallet
-	AuthTypeAPIKey  = "api-key" // Always use API key
-	AuthTypeCredits = "credits" // Spend prepaid credits without authorizing on-chain payments
-	AuthTypeX402    = "x402"    // Always use x402 wallet payment
+	AuthTypeAuto     = "auto"     // API key if set, otherwise x402 wallet
+	AuthTypeAPIKey   = "api-key"  // Always use API key
+	AuthTypeCredits  = "credits"  // Spend prepaid credits without authorizing on-chain payments
+	AuthTypeX402     = "x402"     // Always use x402 wallet payment
+	AuthTypeInternal = "internal" // In-cluster service token via X-Internal-Service
 )
 
 // Config holds all CLI configuration.
@@ -35,7 +36,8 @@ type Config struct {
 	Exchange           string `json:"exchange,omitempty"`
 	Output             string `json:"output,omitempty"`
 	WalletKey          string `json:"wallet_key,omitempty"` // EVM private key for x402 payments
-	Auth               string `json:"auth,omitempty"`       // "auto", "api-key", or "x402"
+	Auth               string `json:"auth,omitempty"`       // "auto", "api-key", "credits", or "x402"
+	InternalToken      string `json:"-"`                    // In-cluster token (env-only, never serialized)
 	BrowserWallet      string `json:"-"`
 	BrowserCreditToken string `json:"-"`
 }
@@ -69,10 +71,17 @@ func Path() (string, error) {
 	return configPath()
 }
 
+// Dir returns the full path to the laevitas config directory (~/.config/laevitas
+// or LAEVITAS_CONFIG_DIR).
+func Dir() (string, error) {
+	return configDir()
+}
+
 // Load reads config from disk, falling back to defaults.
 // Environment variables override file values:
 //
-//	LAEVITAS_API_KEY, LAEVITAS_BASE_URL, LAEVITAS_EXCHANGE, LAEVITAS_OUTPUT
+//	LAEVITAS_API_KEY, LAEVITAS_BASE_URL, LAEVITAS_API_BASE_URL,
+//	LAEVITAS_INTERNAL_TOKEN, LAEVITAS_EXCHANGE, LAEVITAS_OUTPUT
 func Load() (*Config, error) {
 	cfg := &Config{
 		BaseURL: DefaultBaseURL,
@@ -97,6 +106,9 @@ func Load() (*Config, error) {
 	if v := os.Getenv("LAEVITAS_BASE_URL"); v != "" {
 		cfg.BaseURL = v
 	}
+	if v := os.Getenv("LAEVITAS_API_BASE_URL"); v != "" {
+		cfg.BaseURL = v
+	}
 	if v := os.Getenv("LAEVITAS_EXCHANGE"); v != "" {
 		cfg.Exchange = v
 	}
@@ -109,10 +121,15 @@ func Load() (*Config, error) {
 	if v := os.Getenv("LAEVITAS_AUTH"); v != "" {
 		cfg.Auth = v
 	}
+	if !browser.Enabled {
+		if v := os.Getenv("LAEVITAS_INTERNAL_TOKEN"); v != "" {
+			cfg.InternalToken = v
+		}
+	}
 
 	if browser.Enabled {
 		// These credentials exist only in the browser tab and are never serialized.
-		cfg.APIKey, cfg.WalletKey, cfg.Auth = "", "", AuthTypeCredits
+		cfg.APIKey, cfg.WalletKey, cfg.InternalToken, cfg.Auth = "", "", "", AuthTypeCredits
 		if session, ok := browser.Current(cfg.BaseURL); ok {
 			cfg.BrowserWallet, cfg.BrowserCreditToken = session.Wallet, session.CreditToken
 		}

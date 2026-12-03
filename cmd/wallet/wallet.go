@@ -114,6 +114,9 @@ holds no other state.`,
 			}
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"success": true, "data": map[string]any{"address": crypto.PubkeyToAddress(key.PublicKey).Hex(), "network": "eip155:8453", "auth": "credits"}, "meta": map[string]any{"command": "wallet init"}})
 		}
+		if err := cmdutil.RequireTTY("laevitas wallet init", "Use non-interactive setup instead: `laevitas wallet init --generate`, `laevitas wallet set-key 0x<hex>`, or `export LAEVITAS_WALLET_KEY=0x<hex>`."); err != nil {
+			return err
+		}
 		reader := bufio.NewReader(os.Stdin)
 
 		fmt.Println()
@@ -144,8 +147,7 @@ holds no other state.`,
 		// Validate by attempting to derive the address.
 		pc, err := x402.NewPaymentClient(key)
 		if err != nil {
-			output.Errorf("Invalid wallet key: %v", err)
-			return err
+			return fmt.Errorf("invalid wallet key: %w", err)
 		}
 		addr := pc.Address()
 
@@ -238,7 +240,10 @@ interactive user sees what to do, while scripts using
 			// the actionable hint so interactive users know what's missing.
 			fmt.Println()
 			fmt.Fprintln(os.Stderr, `no wallet key configured — run "laevitas wallet init" or set LAEVITAS_WALLET_KEY`)
-			os.Exit(1)
+			if !cmdutil.InteractiveMode {
+				os.Exit(1)
+			}
+			return cmdutil.MarkPrinted(fmt.Errorf("no wallet key configured"))
 		}
 		fmt.Println(state.Address)
 		return nil

@@ -60,23 +60,34 @@ var catalogCmd = &cobra.Command{
 }
 
 var snapshotFlags struct {
-	Currency string
-	Date     string
+	Currency       string
+	InstrumentName string
+	Date           string
 }
 
 var snapshotCmd = &cobra.Command{
 	Use:   "snapshot",
-	Short: "Full options chain snapshot — all strikes, maturities, Greeks",
+	Short: "Options chain or single-instrument snapshot — mark, IV, Greeks, OI",
 	Example: `  laevitas options snapshot --currency BTC
+  laevitas options snapshot --instrument {{OPT_C}}
   laevitas options snapshot --currency ETH --date 2025-02-01T12:00:00Z`,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if snapshotFlags.Currency == "" && snapshotFlags.InstrumentName == "" {
+			return &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeInvalidArgs,
+				Message:    "options snapshot requires either --currency or --instrument",
+				Suggestion: "laevitas options snapshot --currency BTC   OR   laevitas options snapshot --instrument " + cmdutil.ExampleOptionInstrument("BTC", 100000, "C"),
+			}
+		}
 		client, _ := cmdutil.MustClient()
 		params := &api.RequestParams{
-			Exchange: cmdutil.Exchange,
-			Currency: snapshotFlags.Currency,
-			Date:     snapshotFlags.Date,
+			Exchange:       cmdutil.Exchange,
+			Currency:       snapshotFlags.Currency,
+			InstrumentName: snapshotFlags.InstrumentName,
+			Date:           snapshotFlags.Date,
 		}
 		cmdutil.RunAndPrint(client, api.OptionsSnapshot, params)
+		return nil
 	},
 }
 
@@ -123,6 +134,7 @@ Flag notes:
 var tradesFlags struct {
 	cmdutil.CommonFlags
 	InstrumentName string
+	BlockTradeID   string
 	Direction      string
 	OptionType     string
 	Maturity       string
@@ -137,29 +149,34 @@ var tradesFlags struct {
 var tradesCmd = &cobra.Command{
 	Use:   "trades",
 	Short: "Individual options trades with full Greeks and details",
-	Long: `Fetch options trades. Provide either --instrument for a specific option,
-or --currency for cross-instrument flow (max 7-day window).`,
+	Long: `Fetch options trades. Provide --instrument for a specific option,
+--block-trade-id for all legs of a block trade, or --currency for
+cross-instrument flow (max 30-day window).`,
 	Example: `  laevitas options trades --currency BTC --min-premium 5000
   laevitas options trades --instrument {{OPT_C}}
-  laevitas options trades --currency ETH --direction buy --block-only`,
+  laevitas options trades --currency ETH --direction buy --block-only --sort notional --top-n 10 -p 30d
+  laevitas options trades --currency BTC --block-trade-id <block_trade_id>`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := tradesFlags.CommonFlags.ToParams()
+		// When looking up a specific block_trade_id without explicit time flags,
+		// omit Start/End so API v2's 30-day default lookback applies instead of
+		// the CLI's 7-day default window.
+		if tradesFlags.BlockTradeID != "" && tradesFlags.Period == "" && tradesFlags.Start == "" && tradesFlags.End == "" {
+			params.Start = ""
+			params.End = ""
+		}
 		params.InstrumentName = tradesFlags.InstrumentName
+		params.BlockTradeID = tradesFlags.BlockTradeID
 		params.Direction = tradesFlags.Direction
 		params.OptionType = tradesFlags.OptionType
 		params.Maturity = tradesFlags.Maturity
 		params.MinPremium = tradesFlags.MinPremium
+		params.MinNotional = tradesFlags.MinNotional
 		params.Sort = tradesFlags.Sort
 		params.BlockOnly = tradesFlags.BlockOnly
 		params.OpeningOnly = tradesFlags.OpeningOnly
 		params.TopN = tradesFlags.TopN
-		if tradesFlags.MinNotional > 0 {
-			if params.Extra == nil {
-				params.Extra = map[string]string{}
-			}
-			params.Extra["min_notional"] = cmdutil.Ftoa(tradesFlags.MinNotional)
-		}
 		cmdutil.RunAndPrint(client, api.OptionsTrades, params)
 	},
 }
@@ -169,6 +186,7 @@ or --currency for cross-instrument flow (max 7-day window).`,
 var tradesSummaryFlags struct {
 	cmdutil.CommonFlags
 	GroupBy     string
+	SortBy      string
 	Direction   string
 	BlockOnly   bool
 	OpeningOnly bool
@@ -184,19 +202,23 @@ var tradesSummaryCmd = &cobra.Command{
 	Aliases: []string{"ts"},
 	Short:   "Aggregated options trade statistics grouped by axis",
 	Long: `Returns aggregated options trade statistics grouped by a chosen axis.
-Valid --group-by values: exchange, instrument_name, strike, maturity, option_type, direction, strategy.
+Valid --group-by values: exchange, instrument_name, strike, maturity, option_type, direction, strategy, block_trade_id.
 
 Flag notes:
   --group-by is required (the API needs to know what axis to aggregate on).
+  --sort-by orders buckets by volume, notional, or premium_usd.
   Standard -n / --limit / pagination flags apply to the row count returned;
     each row represents one bucket of the chosen group.`,
 	Example: `  laevitas options trades-summary --currency BTC --group-by maturity
   laevitas options trades-summary --currency BTC --group-by option_type --min-premium 5000
+  laevitas options trades-summary --currency BTC --group-by block_trade_id --block-only --sort-by notional -p 7d -n 10
   laevitas options ts --currency ETH --group-by strike -p 24h`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := tradesSummaryFlags.CommonFlags.ToParams()
+		params.Exchange = cmdutil.Exchange
 		params.GroupBy = tradesSummaryFlags.GroupBy
+		params.SortBy = tradesSummaryFlags.SortBy
 		params.Direction = tradesSummaryFlags.Direction
 		params.BlockOnly = tradesSummaryFlags.BlockOnly
 		params.OpeningOnly = tradesSummaryFlags.OpeningOnly
@@ -429,9 +451,9 @@ func init() {
 	catalogCmd.Flags().Float64Var(&catalogFlags.StrikeMin, "strike-min", 0, "Min strike price")
 	catalogCmd.Flags().Float64Var(&catalogFlags.StrikeMax, "strike-max", 0, "Max strike price")
 
-	snapshotCmd.Flags().StringVar(&snapshotFlags.Currency, "currency", "", "Base currency (required)")
+	snapshotCmd.Flags().StringVar(&snapshotFlags.Currency, "currency", "", "Base currency (required unless --instrument is set)")
+	snapshotCmd.Flags().StringVar(&snapshotFlags.InstrumentName, "instrument", "", "Single option instrument (e.g. "+cmdutil.ExampleOptionInstrument("BTC", 100000, "C")+")")
 	snapshotCmd.Flags().StringVar(&snapshotFlags.Date, "date", "", "Snapshot datetime (ISO 8601)")
-	_ = snapshotCmd.MarkFlagRequired("currency")
 
 	flowCmd.Flags().StringVar(&flowFlags.Currency, "currency", "", "Base currency (required)")
 	flowCmd.Flags().StringVar(&flowFlags.Start, "start", "", "Start datetime (ISO 8601)")
@@ -442,6 +464,7 @@ func init() {
 
 	cmdutil.AddCommonFlags(tradesCmd, &tradesFlags.CommonFlags)
 	tradesCmd.Flags().StringVar(&tradesFlags.InstrumentName, "instrument", "", "Specific option instrument")
+	tradesCmd.Flags().StringVar(&tradesFlags.BlockTradeID, "block-trade-id", "", "Filter all legs of a specific block trade ID")
 	tradesCmd.Flags().StringVar(&tradesFlags.Direction, "direction", "", "Filter: buy or sell")
 	tradesCmd.Flags().StringVar(&tradesFlags.OptionType, "type", "", "Filter: C (call) or P (put)")
 	tradesCmd.Flags().StringVar(&tradesFlags.OptionType, "option-type", "", "Filter: C (call) or P (put)")
@@ -455,7 +478,8 @@ func init() {
 	tradesCmd.Flags().IntVar(&tradesFlags.TopN, "top-n", 0, "Return top N trades (no pagination)")
 
 	cmdutil.AddCommonFlags(tradesSummaryCmd, &tradesSummaryFlags.CommonFlags)
-	tradesSummaryCmd.Flags().StringVar(&tradesSummaryFlags.GroupBy, "group-by", "", "Group axis (required): exchange, instrument_name, strike, maturity, option_type, direction, strategy")
+	tradesSummaryCmd.Flags().StringVar(&tradesSummaryFlags.GroupBy, "group-by", "", "Group axis (required): exchange, instrument_name, strike, maturity, option_type, direction, strategy, block_trade_id")
+	tradesSummaryCmd.Flags().StringVar(&tradesSummaryFlags.SortBy, "sort-by", "", "Sort buckets by: volume, notional, premium_usd")
 	tradesSummaryCmd.Flags().StringVar(&tradesSummaryFlags.Direction, "direction", "", "Filter: buy or sell")
 	tradesSummaryCmd.Flags().BoolVar(&tradesSummaryFlags.BlockOnly, "block-only", false, "Only block trades")
 	tradesSummaryCmd.Flags().BoolVar(&tradesSummaryFlags.OpeningOnly, "opening-only", false, "Only opening trades")
@@ -496,6 +520,8 @@ func init() {
 	VolSurfaceCmd.AddCommand(vsTSCmd)
 	VolSurfaceCmd.AddCommand(vsHistCmd)
 
+	initGEX()
+
 	Cmd.AddCommand(catalogCmd)
 	Cmd.AddCommand(snapshotCmd)
 	Cmd.AddCommand(flowCmd)
@@ -510,4 +536,5 @@ func init() {
 	Cmd.AddCommand(refPriceCmd)
 	Cmd.AddCommand(metadataCmd)
 	Cmd.AddCommand(VolSurfaceCmd)
+	Cmd.AddCommand(GEXCmd)
 }

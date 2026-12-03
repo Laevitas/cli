@@ -105,6 +105,9 @@ func looksLikeCurrency(s string) bool {
 }
 
 func runBook(cmd *cobra.Command, args []string) error {
+	if err := cmdutil.RequireTTY("laevitas dash book", "For scripts/agents, use `laevitas ws <market> book <exchange:instrument>` (NDJSON) or `laevitas <market> orderbook-raw <instrument> -o json`."); err != nil {
+		return err
+	}
 	// Normalise the market token at the entry point so internal
 	// code only ever sees the canonical form. Accepts perp,
 	// perpetual, perpetuals, swap, fut, futures, etc. — see

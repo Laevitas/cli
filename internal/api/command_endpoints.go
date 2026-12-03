@@ -82,6 +82,14 @@ func CommandEndpoints() map[string]string {
 		"options vol-surface term-structure": VolSurfaceByTenor,
 		"options vol-surface history":        VolSurfaceByTime,
 
+		// Dealer GEX (under options)
+		"options gex catalog":        OptionsGEXCatalog,
+		"options gex latest":         OptionsGEXLatest,
+		"options gex history":        OptionsGEXHistory,
+		"options gex strikes":        OptionsGEXStrikes,
+		"options gex term-structure": OptionsGEXTermStructure,
+		"options gex profile":        OptionsGEXProfile,
+
 		// Predictions
 		"predictions catalog":    PredictionsCatalog,
 		"predictions categories": PredictionsCategories,

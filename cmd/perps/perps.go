@@ -66,21 +66,24 @@ var catalogCmd = &cobra.Command{
 }
 
 var snapshotFlags struct {
-	Currency string
-	Date     string
+	Currency       string
+	InstrumentName string
+	Date           string
 }
 
 var snapshotCmd = &cobra.Command{
 	Use:   "snapshot",
-	Short: "Market snapshot of ALL perpetuals at a point in time",
+	Short: "Market snapshot of perpetuals (or a single instrument) at a point in time",
 	Example: `  laevitas perps snapshot --currency BTC
+  laevitas perps snapshot --instrument BTC-PERPETUAL
   laevitas perps snapshot --currency ETH`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := &api.RequestParams{
-			Exchange: cmdutil.Exchange,
-			Currency: snapshotFlags.Currency,
-			Date:     snapshotFlags.Date,
+			Exchange:       cmdutil.Exchange,
+			Currency:       snapshotFlags.Currency,
+			InstrumentName: snapshotFlags.InstrumentName,
+			Date:           snapshotFlags.Date,
 		}
 		cmdutil.RunAndPrint(client, api.PerpsSnapshot, params)
 	},
@@ -397,6 +400,7 @@ Flag notes:
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := tradesSummaryFlags.CommonFlags.ToParams()
+		params.Exchange = cmdutil.Exchange
 		params.GroupBy = tradesSummaryFlags.GroupBy
 		params.Direction = tradesSummaryFlags.Direction
 		params.BlockOnly = tradesSummaryFlags.BlockOnly
@@ -450,6 +454,7 @@ func init() {
 	catalogCmd.Flags().StringVar(&catalogFlags.Maturity, "maturity", "", "Filter by maturity (e.g. "+cmdutil.ExampleMaturity()+")")
 
 	snapshotCmd.Flags().StringVar(&snapshotFlags.Currency, "currency", "", "Filter by currency (BTC, ETH)")
+	snapshotCmd.Flags().StringVar(&snapshotFlags.InstrumentName, "instrument", "", "Filter to a single perpetual instrument (e.g. BTC-PERPETUAL, BTCUSDT)")
 	snapshotCmd.Flags().StringVar(&snapshotFlags.Date, "date", "", "Snapshot datetime (ISO 8601)")
 
 	cmdutil.AddCommonFlags(carryCmd, &carryFlags)

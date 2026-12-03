@@ -21,15 +21,16 @@ import (
 
 // Payment method constants for tracking how each request was authenticated.
 const (
-	PaymentMethodAPIKey  = "api-key"
-	PaymentMethodCredit  = "credit"
-	PaymentMethodOnChain = "on-chain"
+	PaymentMethodAPIKey   = "api-key"
+	PaymentMethodCredit   = "credit"
+	PaymentMethodOnChain  = "on-chain"
+	PaymentMethodInternal = "internal"
 )
 
 // RequestMeta holds metadata from the last API request.
 type RequestMeta struct {
 	Duration      time.Duration
-	PaymentMethod string // "api-key", "credit", "on-chain"
+	PaymentMethod string // "api-key", "credit", "on-chain", "internal"
 	Credits       string // remaining credits (x402)
 	Retries       int    // number of 429 retries before success
 	ResponseSize  int    // response body size in bytes
@@ -37,10 +38,11 @@ type RequestMeta struct {
 
 // Client is the LAEVITAS API client.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
-	Verbose    bool
+	baseURL       string
+	apiKey        string
+	internalToken string
+	httpClient    *http.Client
+	Verbose       bool
 
 	// x402 payment support
 	paymentClient *x402.PaymentClient
@@ -90,7 +92,15 @@ func NewClient(cfg *config.Config) *Client {
 	if browser.Enabled {
 		c.creditOnly = true
 		c.apiKey = ""
+		c.internalToken = ""
 		c.creditToken = cfg.BrowserCreditToken
+		useWallet = false
+	} else if cfg.InternalToken != "" {
+		// In-cluster internal-token mode: never send customer API keys or x402.
+		c.internalToken = cfg.InternalToken
+		c.apiKey = ""
+		c.creditToken = ""
+		c.creditOnly = false
 		useWallet = false
 	}
 
@@ -208,11 +218,16 @@ func (e *PaymentError) Code() string {
 
 // NetworkError wraps connectivity failures with a user-friendly message.
 type NetworkError struct {
-	Err error
+	Err     error
+	BaseURL string
 }
 
 func (e *NetworkError) Error() string {
-	return "Cannot reach api.laevitas.ch. Check your internet connection."
+	target := e.BaseURL
+	if target == "" {
+		target = config.DefaultBaseURL
+	}
+	return fmt.Sprintf("Cannot reach %s. Check network connectivity or --base-url / LAEVITAS_API_BASE_URL.", target)
 }
 
 func (e *NetworkError) Unwrap() error {
@@ -271,6 +286,15 @@ type RequestParams struct {
 	MinQuoteAmount float64
 	TopN           int
 	MinNotional    float64
+	BlockTradeID   string
+	SortBy         string
+
+	// Options GEX filters
+	Expiry             string
+	ProfileGroup       string
+	ContributionBasis  string
+	MinAbsContribution float64
+	IncludeExpiries    bool
 
 	// Cross-product instruments registry. BaseCurrency is distinct from
 	// Currency: the registry endpoint uses ?base_currency, while product
@@ -383,6 +407,27 @@ func (c *Client) buildURL(path string, params *RequestParams) string {
 	if params.MinNotional > 0 {
 		q.Set("min_notional", fmt.Sprintf("%.0f", params.MinNotional))
 	}
+	if params.BlockTradeID != "" {
+		q.Set("block_trade_id", params.BlockTradeID)
+	}
+	if params.SortBy != "" {
+		q.Set("sort_by", params.SortBy)
+	}
+	if params.Expiry != "" {
+		q.Set("expiry", params.Expiry)
+	}
+	if params.ProfileGroup != "" {
+		q.Set("profile_group", params.ProfileGroup)
+	}
+	if params.ContributionBasis != "" {
+		q.Set("contribution_basis", params.ContributionBasis)
+	}
+	if params.MinAbsContribution > 0 {
+		q.Set("min_abs_contribution", fmt.Sprintf("%g", params.MinAbsContribution))
+	}
+	if params.IncludeExpiries {
+		q.Set("include_expiries", "true")
+	}
 	if params.Category != "" {
 		q.Set("category", params.Category)
 	}
@@ -463,10 +508,40 @@ func isNetworkError(err error) bool {
 
 const maxRetries = 3
 
+// isAllowedInternalHost validates that rawURL targets an explicit API v2
+// in-cluster service host or loopback host before X-Internal-Service is ever
+// attached. Any other host (including other in-cluster services) is refused
+// fail-closed so the internal token can never leak outside API v2.
+func isAllowedInternalHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	switch host {
+	case "svc-apiv2.prod.svc.cluster.local",
+		"svc-apiv2-dev.dev.svc.cluster.local",
+		"localhost",
+		"127.0.0.1",
+		"::1":
+		return true
+	default:
+		return false
+	}
+}
+
 // Do performs an authenticated API request and returns the raw body.
 // It automatically retries on 429 with exponential backoff and wraps
 // network errors with user-friendly messages.
 func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) {
+	if c.internalToken != "" && !isAllowedInternalHost(c.baseURL) {
+		return nil, &APIError{
+			StatusCode: http.StatusForbidden,
+			Message:    fmt.Sprintf("Refused to send internal service token to non-allowlisted host %q. Allowed hosts: svc-apiv2.prod.svc.cluster.local, svc-apiv2-dev.dev.svc.cluster.local, localhost, 127.0.0.1, ::1.", c.baseURL),
+			Endpoint:   path,
+		}
+	}
+
 	fullURL := c.buildURL(path, params)
 	c.LastMeta = RequestMeta{} // reset for each call
 	startTime := time.Now()
@@ -479,12 +554,12 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			return nil, fmt.Errorf("creating request: %w", err)
 		}
 
-		// Auth — header name is "apiKey" per LAEVITAS API convention
-		if c.apiKey != "" {
+		// Auth — mutually exclusive: X-Internal-Service > apiKey > X-Credit-Token
+		if c.internalToken != "" {
+			req.Header.Set("X-Internal-Service", c.internalToken)
+		} else if c.apiKey != "" {
 			req.Header.Set("apiKey", c.apiKey)
-		}
-		// Send cached x402 credit token if available (and no API key)
-		if c.apiKey == "" && c.creditToken != "" {
+		} else if c.creditToken != "" {
 			req.Header.Set("X-Credit-Token", c.creditToken)
 			usedCredit = true
 		}
@@ -495,6 +570,9 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			dump, _ := httputil.DumpRequestOut(req, false)
 			// Redact sensitive headers before printing
 			dumpStr := string(dump)
+			if c.internalToken != "" {
+				dumpStr = strings.ReplaceAll(dumpStr, c.internalToken, "[redacted]")
+			}
 			if c.apiKey != "" {
 				dumpStr = strings.Replace(dumpStr, c.apiKey, config.MaskKey(c.apiKey), -1)
 			}
@@ -507,7 +585,7 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if isNetworkError(err) {
-				return nil, &NetworkError{Err: err}
+				return nil, &NetworkError{Err: err, BaseURL: c.baseURL}
 			}
 			return nil, fmt.Errorf("request failed: %w", err)
 		}
@@ -523,29 +601,42 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			// Print headers
 			for k, vals := range resp.Header {
 				for _, v := range vals {
-					if strings.EqualFold(k, "X-Credit-Token") || strings.EqualFold(k, "Set-Cookie") {
+					if strings.EqualFold(k, "X-Credit-Token") || strings.EqualFold(k, "Set-Cookie") || strings.EqualFold(k, "X-Internal-Service") {
 						v = "[redacted]"
 					}
 					fmt.Fprintf(os.Stderr, "%s: %s\n", k, v)
 				}
 			}
-			// Print body (truncated at 2000 chars for readability)
+			// Print body (redacted and truncated at 2000 chars for readability)
 			bodyStr := string(body)
+			if c.internalToken != "" {
+				bodyStr = strings.ReplaceAll(bodyStr, c.internalToken, "[redacted]")
+			}
+			if c.apiKey != "" {
+				bodyStr = strings.ReplaceAll(bodyStr, c.apiKey, config.MaskKey(c.apiKey))
+			}
+			if c.creditToken != "" {
+				bodyStr = strings.ReplaceAll(bodyStr, c.creditToken, config.MaskKey(c.creditToken))
+			}
 			if len(bodyStr) > 2000 {
 				bodyStr = bodyStr[:2000] + "\n... (truncated)"
 			}
 			fmt.Fprintf(os.Stderr, "\n%s\n", bodyStr)
 		}
 
-		// Cache credit token and credits remaining from any response
-		c.extractCreditHeaders(resp)
+		// Cache credit token and credits remaining from any response (never in internal-token mode)
+		if c.internalToken == "" {
+			c.extractCreditHeaders(resp)
+		}
 
 		if resp.StatusCode == http.StatusOK {
 			// Track request metadata
 			c.LastMeta.Duration = time.Since(startTime)
 			c.LastMeta.ResponseSize = len(body)
 			c.LastMeta.Retries = attempt
-			if c.apiKey != "" {
+			if c.internalToken != "" {
+				c.LastMeta.PaymentMethod = PaymentMethodInternal
+			} else if c.apiKey != "" {
 				c.LastMeta.PaymentMethod = PaymentMethodAPIKey
 			} else if usedCredit {
 				c.LastMeta.PaymentMethod = PaymentMethodCredit
@@ -553,8 +644,15 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			return body, nil
 		}
 
-		// 402: Payment Required — try x402 payment
+		// 402: Payment Required — try x402 payment (never in internal-token mode)
 		if resp.StatusCode == http.StatusPaymentRequired {
+			if c.internalToken != "" {
+				return nil, &APIError{
+					StatusCode: resp.StatusCode,
+					Message:    "Internal service request received HTTP 402; x402 payment is disabled in internal-token mode.",
+					Endpoint:   path,
+				}
+			}
 			result, err := c.handlePaymentRequired(method, fullURL, resp, body, path)
 			c.LastMeta.Duration = time.Since(startTime)
 			return result, err
@@ -568,6 +666,11 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 
 		// 401/403: auth error
 		if apiErr.IsAuthError() {
+			// Never attempt x402 fallback when using internal-service authentication.
+			if c.internalToken != "" {
+				apiErr.Message = fmt.Sprintf("Internal service authentication failed (HTTP %d). Check LAEVITAS_INTERNAL_TOKEN.", resp.StatusCode)
+				return nil, apiErr
+			}
 			// If wallet is configured (no API key), treat 401 as 402 — trigger x402 payment
 			if c.apiKey == "" && c.paymentClient != nil {
 				result, err := c.handlePaymentRequired(method, fullURL, resp, body, path)
@@ -691,7 +794,7 @@ func (c *Client) handlePaymentRequired(method, fullURL string, resp *http.Respon
 	retryResp, err := c.httpClient.Do(retryReq)
 	if err != nil {
 		if isNetworkError(err) {
-			return nil, &NetworkError{Err: err}
+			return nil, &NetworkError{Err: err, BaseURL: c.baseURL}
 		}
 		return nil, fmt.Errorf("x402 retry failed: %w", err)
 	}

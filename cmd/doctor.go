@@ -63,13 +63,14 @@ type doctorCheck struct {
 // and CLI installation. Useful when an agent reports a doctor result
 // to the user; the user can repro the same environment.
 type doctorEnv struct {
-	BinaryPath       string `json:"binary_path"`
-	ConfigPath       string `json:"config_path"`
-	ConfigSource     string `json:"config_source"`     // "file" | "env" | "default"
-	APIKeySource     string `json:"api_key_source"`    // "env" | "config" | "none"
-	WalletKeySource  string `json:"wallet_key_source"` // "env" | "config" | "none"
-	Platform         string `json:"platform"`          // GOOS/GOARCH
-	NetworkTimeoutMs int64  `json:"network_timeout_ms"`
+	BinaryPath          string `json:"binary_path"`
+	ConfigPath          string `json:"config_path"`
+	ConfigSource        string `json:"config_source"`         // "file" | "env" | "default"
+	APIKeySource        string `json:"api_key_source"`        // "env" | "config" | "none"
+	InternalTokenSource string `json:"internal_token_source"` // "env" | "none"
+	WalletKeySource     string `json:"wallet_key_source"`     // "env" | "config" | "none"
+	Platform            string `json:"platform"`              // GOOS/GOARCH
+	NetworkTimeoutMs    int64  `json:"network_timeout_ms"`
 }
 
 type doctorReport struct {
@@ -140,7 +141,10 @@ Run with --quiet to print only the failures (useful in CI). Use
 
 		// Exit non-zero only on real failures. Skipped is OK; warn is OK.
 		if report.Summary.Fail > 0 {
-			os.Exit(1)
+			if !cmdutil.InteractiveMode {
+				os.Exit(1)
+			}
+			return cmdutil.MarkPrinted(fmt.Errorf("doctor reported %d failing check(s)", report.Summary.Fail))
 		}
 		return nil
 	},
@@ -224,14 +228,19 @@ func buildDoctorEnv() doctorEnv {
 	apiKeySource := "none"
 	if os.Getenv("LAEVITAS_API_KEY") != "" {
 		apiKeySource = "env"
-	} else if cfg, err := config.Load(); err == nil && cfg.APIKey != "" {
+	} else if cfg, err := cmdutil.LoadConfig(); err == nil && cfg.APIKey != "" {
 		apiKeySource = "config"
+	}
+
+	internalTokenSource := "none"
+	if os.Getenv("LAEVITAS_INTERNAL_TOKEN") != "" {
+		internalTokenSource = "env"
 	}
 
 	walletKeySource := "none"
 	if os.Getenv("LAEVITAS_WALLET_KEY") != "" {
 		walletKeySource = "env"
-	} else if cfg, err := config.Load(); err == nil && cfg.WalletKey != "" {
+	} else if cfg, err := cmdutil.LoadConfig(); err == nil && cfg.WalletKey != "" {
 		walletKeySource = "config"
 	}
 
@@ -246,13 +255,14 @@ func buildDoctorEnv() doctorEnv {
 	}
 
 	return doctorEnv{
-		BinaryPath:       binPath,
-		ConfigPath:       cfgPath,
-		ConfigSource:     configSource,
-		APIKeySource:     apiKeySource,
-		WalletKeySource:  walletKeySource,
-		Platform:         fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-		NetworkTimeoutMs: doctorTimeout.Milliseconds(),
+		BinaryPath:          binPath,
+		ConfigPath:          cfgPath,
+		ConfigSource:        configSource,
+		APIKeySource:        apiKeySource,
+		InternalTokenSource: internalTokenSource,
+		WalletKeySource:     walletKeySource,
+		Platform:            fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		NetworkTimeoutMs:    doctorTimeout.Milliseconds(),
 	}
 }
 
@@ -260,7 +270,7 @@ func buildDoctorEnv() doctorEnv {
 // var is set. Used to flag config_source = "env" in the doctor report
 // when the user's environment is overriding their config file.
 func anyConfigEnvSet() bool {
-	for _, k := range []string{"LAEVITAS_BASE_URL", "LAEVITAS_EXCHANGE", "LAEVITAS_OUTPUT", "LAEVITAS_AUTH"} {
+	for _, k := range []string{"LAEVITAS_BASE_URL", "LAEVITAS_API_BASE_URL", "LAEVITAS_INTERNAL_TOKEN", "LAEVITAS_EXCHANGE", "LAEVITAS_OUTPUT", "LAEVITAS_AUTH"} {
 		if os.Getenv(k) != "" {
 			return true
 		}
@@ -323,7 +333,7 @@ func checkVersionFreshness() doctorCheck {
 
 func checkConfigFile() (doctorCheck, *config.Config) {
 	start := time.Now()
-	cfg, err := config.Load()
+	cfg, err := cmdutil.LoadConfig()
 	dur := time.Since(start).Milliseconds()
 	if err != nil {
 		return doctorCheck{
@@ -358,6 +368,13 @@ func checkAPIKeyPresent(cfg *config.Config) doctorCheck {
 			Name:   "api_key_present",
 			Status: statusSkip,
 			Detail: "skipped (config not loaded)",
+		}
+	}
+	if cfg.InternalToken != "" {
+		return doctorCheck{
+			Name:   "api_key_present",
+			Status: statusPass,
+			Detail: "internal service token configured (source: env); API key not required",
 		}
 	}
 	if cfg.APIKey == "" {
@@ -396,7 +413,7 @@ func checkBaseURLReachable(cfg *config.Config) doctorCheck {
 			Name:        "api_base_url",
 			Status:      statusFail,
 			Detail:      fmt.Sprintf("HEAD %s failed: %s", baseURL, err),
-			Remediation: "check internet connectivity; verify LAEVITAS_BASE_URL if overridden",
+			Remediation: "check internet connectivity; verify --base-url / LAEVITAS_API_BASE_URL / LAEVITAS_BASE_URL if overridden",
 			DurationMs:  dur,
 		}
 	}
@@ -435,8 +452,12 @@ func checkAPIKeyValid(cfg *config.Config, presenceStatus checkStatus) doctorChec
 		// Distinguish auth failures from network/server hiccups.
 		msg := err.Error()
 		remediation := ""
-		if strings.Contains(msg, "401") || strings.Contains(strings.ToLower(msg), "unauthor") {
-			remediation = "rotate or refresh: laevitas config set api_key <new-key>"
+		if strings.Contains(msg, "401") || strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "unauthor") || strings.Contains(strings.ToLower(msg), "internal service") {
+			if cfg.InternalToken != "" {
+				remediation = "verify LAEVITAS_INTERNAL_TOKEN and --base-url / LAEVITAS_API_BASE_URL (must target an internal cluster or loopback host)"
+			} else {
+				remediation = "rotate or refresh: laevitas config set api_key <new-key>"
+			}
 		}
 		return doctorCheck{
 			Name:        "api_key_valid",
@@ -460,6 +481,13 @@ func checkWSGateway(cfg *config.Config, presenceStatus checkStatus) doctorCheck 
 			Name:   "ws_gateway",
 			Status: statusSkip,
 			Detail: "skipped (no API key configured)",
+		}
+	}
+	if cfg != nil && cfg.InternalToken != "" && cfg.APIKey == "" {
+		return doctorCheck{
+			Name:   "ws_gateway",
+			Status: statusSkip,
+			Detail: "skipped (internal-token mode covers REST only; WebSocket gateway requires an API key)",
 		}
 	}
 	// Skipping the actual WebSocket dial in v0.9.0 — wsclient.Dial

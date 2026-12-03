@@ -63,29 +63,28 @@ Press 'q' or Ctrl+C to exit watch mode.`,
 	DisableFlagParsing: true,
 	SilenceUsage:       true,
 	SilenceErrors:      true,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		// Handle --help / -h manually since DisableFlagParsing is true
 		for _, a := range args {
 			if a == "--help" || a == "-h" {
-				cmd.Help()
-				return
+				return cmd.Help()
 			}
+		}
+		if err := cmdutil.RequireTTY("laevitas watch", "Run the underlying REST command with `-o json` or use `laevitas ws ...` for non-interactive streaming."); err != nil {
+			return err
 		}
 		if len(args) < 2 {
-			cmd.Help()
-			return
+			return cmd.Help()
 		}
-		if err := runWatch(args); err != nil {
-			output.Errorf("%s", err)
-			if !cmdutil.InteractiveMode {
-				os.Exit(1)
-			}
-		}
+		return runWatch(args)
 	},
 }
 
 // runWatch is the main watch loop.
 func runWatch(args []string) error {
+	if err := cmdutil.RequireTTY("laevitas watch", "Run the underlying REST command with `-o json` or use `laevitas ws ...` for non-interactive streaming."); err != nil {
+		return err
+	}
 	if len(args) < 2 {
 		return fmt.Errorf("usage: watch <interval> <command> [args...]")
 	}
@@ -313,6 +312,32 @@ func resolveWatchCommand(args []string) (string, *api.RequestParams, error) {
 		if v, parseErr := strconv.ParseFloat(f.Value.String(), 64); parseErr == nil {
 			params.MinNotional = v
 		}
+	}
+	if f := cmd.Flags().Lookup("block-trade-id"); f != nil && f.Value.String() != "" {
+		params.BlockTradeID = f.Value.String()
+	}
+	if f := cmd.Flags().Lookup("sort-by"); f != nil && f.Value.String() != "" {
+		params.SortBy = f.Value.String()
+	}
+	if f := cmd.Flags().Lookup("expiry"); f != nil && f.Value.String() != "" {
+		params.Expiry = f.Value.String()
+	}
+	if f := cmd.Flags().Lookup("profile-group"); f != nil && f.Value.String() != "" {
+		params.ProfileGroup = f.Value.String()
+	}
+	if f := cmd.Flags().Lookup("include-expiries"); f != nil && f.Value.String() == "true" {
+		params.IncludeExpiries = true
+	}
+	if f := cmd.Flags().Lookup("contribution-basis"); f != nil && f.Value.String() != "" {
+		params.ContributionBasis = f.Value.String()
+	}
+	if f := cmd.Flags().Lookup("min-abs-contribution"); f != nil && f.Value.String() != "" && f.Value.String() != "0" {
+		if v, parseErr := strconv.ParseFloat(f.Value.String(), 64); parseErr == nil {
+			params.MinAbsContribution = v
+		}
+	}
+	if f := cmd.Flags().Lookup("instrument"); f != nil && f.Value.String() != "" {
+		params.InstrumentName = f.Value.String()
 	}
 
 	// If the command expects a positional instrument argument

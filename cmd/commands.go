@@ -43,6 +43,7 @@ type commandManifest struct {
 type commandManifestE struct {
 	Path         string                `json:"path"`
 	Short        string                `json:"short"`
+	Summary      string                `json:"summary,omitempty"`
 	Long         string                `json:"long,omitempty"`
 	Args         []commandManifestArg  `json:"args"`
 	Flags        []commandManifestFlag `json:"flags"`
@@ -55,6 +56,9 @@ type commandManifestE struct {
 	// require the wallet.
 	RequiresWallet bool     `json:"requires_wallet"`
 	Streaming      bool     `json:"streaming"`
+	ReadOnly       bool     `json:"read_only"`
+	Intent         string   `json:"intent,omitempty"`
+	Answers        []string `json:"answers,omitempty"`
 	OutputModes    []string `json:"output_modes"`
 	// EndpointHint is the REST URL the command typically hits.
 	// Treated as metadata, not a stability contract — the URL may
@@ -78,39 +82,41 @@ type commandManifestFlag struct {
 	Description string `json:"description"`
 }
 
-var commandsFilter string
+var (
+	commandsFilter   string
+	commandsReadOnly bool
+)
 
 var commandsCmd = &cobra.Command{
 	Use:   "commands",
 	Short: "Print a machine-readable inventory of every command, flag, and arg",
 	Long: `Walks the entire CLI command tree and emits one JSON document
-describing every command — path, short/long help, args, flags, examples,
-aliases, and execution constraints (requires_auth, requires_wallet,
-streaming, output_modes). Designed for agents doing first-run discovery
-so they can ingest one document instead of crawling --help for 80+
-commands.
+describing every command — path, short/long help, intent, trader questions
+answered, args, flags, examples, aliases, and execution constraints
+(read_only, requires_auth, requires_wallet, streaming, output_modes).
+Designed for agents doing first-run discovery so they can ingest one
+document instead of crawling --help for 80+ commands.
 
 Output defaults to JSON regardless of TTY (the whole point is
 machine-readability). Humans wanting a browseable list can pass
 -o table.
 
-Use --filter to narrow the output to commands whose path contains
-the given substring. Cheap convenience for both humans and agents
-who only need a slice.`,
+Use --read-only to include only non-mutating, non-interactive commands
+safe for autonomous agent execution. Use --filter to narrow by substring.`,
 	Example: `  laevitas commands                 # full JSON manifest
+  laevitas commands --read-only      # only safe read-only data commands
   laevitas commands -o table         # human-readable summary
-  laevitas commands --filter ws      # only WebSocket commands
-  laevitas commands --filter book    # everything orderbook-related
-  laevitas commands -o json | jq '.data.commands[] | select(.streaming)'`,
+  laevitas commands --filter gex     # only dealer GEX commands
+  laevitas commands -o json | jq '.data.commands[] | select(.read_only)'`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		manifest := buildCommandManifest(rootCmd, commandsFilter)
+		manifest := buildCommandManifestWithOptions(rootCmd, commandsFilter, commandsReadOnly)
 
 		// Force JSON unless the user explicitly asked for a different
 		// format. The default `auto` resolves to table in a TTY, but
 		// this command's audience is agents — table view is opt-in.
-		format := output.Resolve(cmdutil.OutputFormat)
-		if cmdutil.OutputFormat == "auto" || cmdutil.OutputFormat == "" {
+		format := output.Resolve(cmdutil.EffectiveOutputFormat())
+		if (cmdutil.OutputFormat == "auto" || cmdutil.OutputFormat == "") && !cmdutil.OutputExplicit {
 			format = output.FormatJSON
 		}
 
@@ -126,6 +132,8 @@ who only need a slice.`,
 func init() {
 	commandsCmd.Flags().StringVar(&commandsFilter, "filter", "",
 		"Only include commands whose path contains this substring (case-insensitive).")
+	commandsCmd.Flags().BoolVar(&commandsReadOnly, "read-only", false,
+		"Only include read-only commands safe for autonomous agent execution.")
 	rootCmd.AddCommand(commandsCmd)
 }
 
@@ -133,6 +141,10 @@ func init() {
 // one entry per leaf-or-group command. Excludes the implicit `help`
 // subcommand cobra adds to every parent.
 func buildCommandManifest(root *cobra.Command, filter string) commandManifest {
+	return buildCommandManifestWithOptions(root, filter, false)
+}
+
+func buildCommandManifestWithOptions(root *cobra.Command, filter string, readOnlyOnly bool) commandManifest {
 	endpoints := api.CommandEndpoints()
 	var entries []commandManifestE
 
@@ -144,7 +156,7 @@ func buildCommandManifest(root *cobra.Command, filter string) commandManifest {
 		if c.Name() == "help" || c.Hidden {
 			return
 		}
-		path := append(prefix, c.Name())
+		path := append(append([]string(nil), prefix...), c.Name())
 		// Skip the root command itself; we want only its children.
 		if len(path) > 1 {
 			entries = append(entries, buildEntry(c, path, endpoints))
@@ -154,6 +166,26 @@ func buildCommandManifest(root *cobra.Command, filter string) commandManifest {
 		}
 	}
 	walk(root, nil)
+
+	if readOnlyOnly {
+		// Identify non-leaf parent group commands (any path that is a strict
+		// token prefix of another command) so --read-only surfaces only
+		// executable leaf commands.
+		parents := make(map[string]bool)
+		for _, e := range entries {
+			parts := strings.Fields(e.Path)
+			for i := 1; i < len(parts); i++ {
+				parents[strings.Join(parts[:i], " ")] = true
+			}
+		}
+		filtered := make([]commandManifestE, 0, len(entries))
+		for _, e := range entries {
+			if e.ReadOnly && !parents[e.Path] {
+				filtered = append(filtered, e)
+			}
+		}
+		entries = filtered
+	}
 
 	// Apply --filter (case-insensitive substring match on path).
 	if filter != "" {
@@ -182,9 +214,15 @@ func buildCommandManifest(root *cobra.Command, filter string) commandManifest {
 
 func buildEntry(c *cobra.Command, path []string, endpoints map[string]string) commandManifestE {
 	pathStr := strings.Join(path[1:], " ") // drop the "laevitas" root
+	meta := commandIntents[pathStr]
+	summary := meta.Intent
+	if summary == "" {
+		summary = c.Short
+	}
 	return commandManifestE{
 		Path:           pathStr,
 		Short:          c.Short,
+		Summary:        summary,
 		Long:           strings.TrimSpace(c.Long),
 		Args:           parseArgsFromUse(c.Use),
 		Flags:          collectFlags(c),
@@ -193,6 +231,9 @@ func buildEntry(c *cobra.Command, path []string, endpoints map[string]string) co
 		RequiresAuth:   commandRequiresAuth(pathStr),
 		RequiresWallet: commandRequiresWallet(pathStr),
 		Streaming:      commandIsStreaming(pathStr),
+		ReadOnly:       commandIsReadOnly(pathStr),
+		Intent:         meta.Intent,
+		Answers:        meta.Answers,
 		OutputModes:    commandOutputModes(pathStr),
 		EndpointHint:   endpoints[pathStr],
 	}
@@ -355,19 +396,174 @@ func commandIsStreaming(path string) bool {
 	return path == "agent mcp" || strings.HasPrefix(path, "ws") || strings.HasPrefix(path, "dash")
 }
 
-// commandOutputModes enumerates the -o values the command accepts.
-// REST commands accept the full set; ws emits NDJSON and skips
-// table/csv; dash is TTY-only and ignores -o entirely. Watch is
-// table-only (its raison d'être is the live grid). Doctor accepts
-// table and json.
-//
-// Dash returns an empty slice deliberately — the manifest's
-// agent-readable shape is "no output modes available", which is
-// the truth: dash refuses to run when stdout is not a TTY, so
-// agents reading the manifest should know up front that piping
-// `dash ...` into a parser will fail with a TTY-only error rather
-// than yielding JSON.
+// commandIsReadOnly reports whether a command is safe for autonomous read-only
+// agent invocation (no wallet/payment/key/config/account mutations, no
+// streaming/TUI hangs, no local-environment probing, and no recursive assistant
+// invocations).
+func commandIsReadOnly(path string) bool {
+	switch {
+	case path == "wallet" || strings.HasPrefix(path, "wallet "):
+		return false
+	case path == "config" || strings.HasPrefix(path, "config "):
+		return false
+	case (path == "agent" || strings.HasPrefix(path, "agent ")) &&
+		path != "agent catalog" && path != "agent sample":
+		return false
+	case path == "doctor":
+		return false
+	case path == "completion" || strings.HasPrefix(path, "completion "):
+		return false
+	case path == "ws" || strings.HasPrefix(path, "ws "):
+		return false
+	case path == "dash" || strings.HasPrefix(path, "dash "):
+		return false
+	case path == "watch":
+		return false
+	case path == "update":
+		return false
+	case path == "ask" || strings.HasPrefix(path, "ask "):
+		return false
+	default:
+		return true
+	}
+}
+
+type commandIntentMeta struct {
+	Intent  string
+	Answers []string
+}
+
+var commandIntents = map[string]commandIntentMeta{
+	"options trades": {
+		Intent: "Fetch individual options prints, block legs, and large trades up to 30 days back",
+		Answers: []string{
+			"What were the largest BTC or ETH options block trades over the last 7d or 30d?",
+			"Show all legs of a specific block trade by --block-trade-id",
+			"What recent call or put trades printed above a premium or notional threshold?",
+		},
+	},
+	"options trades-summary": {
+		Intent: "Aggregate options trade volume, notional, and premium grouped by strike, maturity, strategy, or block_trade_id",
+		Answers: []string{
+			"What were the top multi-day block trades ranked by notional or premium_usd?",
+			"Which strikes or maturities saw the most options volume over a multi-day window?",
+			"Break down options flow by call/put, direction, or strategy",
+		},
+	},
+	"options snapshot": {
+		Intent: "Point-in-time options chain or single-instrument live mark price, IV, Greeks, and open interest",
+		Answers: []string{
+			"What is the current mark price, implied volatility, delta, gamma, vega, and OI for a specific option (--instrument)?",
+			"Show the full options chain snapshot for BTC or ETH across all strikes and maturities",
+		},
+	},
+	"options flow": {
+		Intent: "Aggregated options flow summary with premium-weighted volume, Greeks exposure, and notable trades",
+		Answers: []string{
+			"Summarize recent BTC or ETH options flow and notable large trades",
+			"Which strikes are most active in options flow right now?",
+		},
+	},
+	"options gex strikes": {
+		Intent: "Dealer gamma exposure (GEX) broken down by strike to locate call walls, put walls, and pin levels",
+		Answers: []string{
+			"Where are the biggest dealer gamma walls and pin strikes for BTC or ETH?",
+			"Show dealer GEX per strike for an expiry or strike range",
+		},
+	},
+	"options gex profile": {
+		Intent: "Dealer gamma exposure profile across spot price levels and gamma flip curve",
+		Answers: []string{
+			"How does dealer GEX change across spot prices and where is the gamma flip level?",
+			"Show the zero-gamma / gamma flip profile for BTC or ETH",
+		},
+	},
+	"options gex latest": {
+		Intent: "Latest aggregate dealer GEX, net gamma regime, and gamma flip summary",
+		Answers: []string{
+			"Are dealers net long or short gamma right now and what is the gamma flip price?",
+			"What is the latest aggregate BTC or ETH dealer GEX?",
+		},
+	},
+	"options gex history": {
+		Intent: "Historical time-series of aggregate dealer GEX and gamma flip levels",
+		Answers: []string{
+			"How has BTC or ETH dealer gamma exposure evolved over the past week or month?",
+		},
+	},
+	"options gex term-structure": {
+		Intent: "Dealer gamma exposure grouped by expiry across the options term structure",
+		Answers: []string{
+			"Which expiries hold the largest share of dealer gamma exposure?",
+		},
+	},
+	"options gex catalog": {
+		Intent: "List currencies and exchanges with dealer GEX coverage",
+		Answers: []string{
+			"Which assets and venues have dealer GEX data available?",
+		},
+	},
+	"options vol-surface snapshot": {
+		Intent: "Point-in-time volatility surface across maturities (ATM IV, 25d skew, butterfly)",
+		Answers: []string{
+			"What are current ATM IV and 25-delta skew across expiries for BTC or ETH?",
+		},
+	},
+	"options vol-surface term-structure": {
+		Intent: "Constant-maturity interpolated implied volatility term structure (1d to 365d)",
+		Answers: []string{
+			"Is the BTC or ETH IV term structure in contango or backwardation?",
+		},
+	},
+	"futures snapshot": {
+		Intent: "Point-in-time dated futures term structure or single-contract mark, basis, carry, and OI",
+		Answers: []string{
+			"What is the current mark price, basis, annualized carry, and OI for dated futures or a specific contract (--instrument)?",
+			"Which dated future has the highest annualized cash-and-carry yield?",
+		},
+	},
+	"futures carry": {
+		Intent: "Historical basis and annualized carry time-series for a dated futures contract",
+		Answers: []string{
+			"How has basis and annualized carry changed over time for a dated future?",
+		},
+	},
+	"perps snapshot": {
+		Intent: "Point-in-time perpetual swap snapshot across a currency or for a single contract",
+		Answers: []string{
+			"What is the current mark price, funding rate, basis, and open interest for perpetuals or a specific perp (--instrument)?",
+		},
+	},
+	"perps carry": {
+		Intent: "Historical funding rate, basis, and annualized carry time-series for a perpetual swap",
+		Answers: []string{
+			"What is the current and historical funding rate or carry for BTC-PERPETUAL or BTCUSDT?",
+		},
+	},
+	"spot snapshot": {
+		Intent: "Point-in-time spot market prices and volume across a venue/currency or a single pair",
+		Answers: []string{
+			"What is the live spot price and 24h volume for a spot pair (--instrument) or currency?",
+		},
+	},
+	"analytics realized-volatility": {
+		Intent: "Annualized realized volatility (close-to-close, Parkinson, Garman-Klass) snapshot or history",
+		Answers: []string{
+			"What is 7d, 30d, or 90d realized volatility for BTC or ETH and how does it compare to implied vol?",
+		},
+	},
+	"instruments list": {
+		Intent: "Cross-venue instrument discovery across spot, perpetuals, futures, options, and predictions",
+		Answers: []string{
+			"Find exact canonical instrument names across exchanges before running time-series queries",
+		},
+	},
+}
+
 func commandOutputModes(path string) []string {
+	if path == "ask" {
+		return []string{"auto", "json"}
+	}
 	if strings.HasPrefix(path, "agent ") {
 		return []string{"json"}
 	}

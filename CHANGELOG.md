@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at 0.5.0.
 
+## [0.14.0] — 2026-12-03
+
+### Added
+
+- `laevitas ask "<question>"` (`--agent`, `--session`, `--follow-up`, `--backend-url`, `-o json`) to query your own Laevitas assistant through `laevitas-backend` using your user login, streaming steps (with definition checks shown strictly as `"Checking definitions"`), final answer text, and panel links.
+- In-cluster internal-service auth (`LAEVITAS_INTERNAL_TOKEN` → `X-Internal-Service`) and base-URL override (`--base-url` / `LAEVITAS_API_BASE_URL`), strictly restricted fail-closed to `svc-apiv2.prod.svc.cluster.local`, `svc-apiv2-dev.dev.svc.cluster.local`, and loopback (`localhost`, `127.0.0.1`, `::1`), mutually exclusive with customer API keys and x402 wallets.
+- Shared per-field verification support: `--verified-only` flag and `LAEVITAS_AGENT=1` agent mode read `meta.verification` (`field → bool`), strip unverified fields from `.data`, and report `meta.withheld_fields`; human table mode marks unverified columns.
+- `laevitas options gex` subcommand group (`catalog`, `latest`, `history`, `strikes`, `term-structure`, `profile`) for dealer gamma by strike, term structure, and gamma-flip profiles.
+- New query flags: `--block-trade-id` (with 30-day default lookback) on `options trades`, `--sort-by` and `block_trade_id` grouping on `options trades-summary`, and single-instrument `--instrument` lookup on `options`, `futures`, `perps`, and `spot` `snapshot`.
+- Agent ergonomics: `--read-only` filter plus `read_only`, `summary`, `intent`, and `answers` metadata on `laevitas commands`; stable CLI error codes with actionable `suggestion` fields in JSON error envelopes; offline `laevitas agent sample --offline` fallback.
+
+### Changed
+
+- Non-TTY invocations fail fast with `INTERACTIVE_REQUIRED` instead of entering interactive prompts or TUI modes (`interactive`, `config init`, `wallet init`, `watch`, `dash`), and ANSI metadata lines are suppressed in JSON, agent, and non-TTY modes.
+- `options`, `futures`, and `perps` `trades-summary` now always pass the resolved exchange selector (`deribit` by default) to match the API v2 contract.
+- Updated `skills/laevitas-cli/` documentation with intent mappings, verification behavior, new commands/flags, and `laevitas ask`.
+
 ## [0.13.0] — 2026-11-06
 
 ### Added
