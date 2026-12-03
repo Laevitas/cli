@@ -1,0 +1,235 @@
+package oauth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/laevitas/cli/internal/version"
+)
+
+const (
+	// DefaultClientID is the public OAuth client ID for the Laevitas CLI.
+	DefaultClientID = "laevitas-cli"
+
+	// DefaultScope requests market-data reads, AI assistant asks, and refresh tokens.
+	DefaultScope = "read ask offline_access"
+
+	// DefaultHTTPTimeout caps discovery, token exchange, refresh, revoke, and userinfo calls.
+	DefaultHTTPTimeout = 15 * time.Second
+
+	// DefaultBrowserLoginTimeout caps waiting for the local loopback OAuth callback.
+	DefaultBrowserLoginTimeout = 5 * time.Minute
+
+	// RefreshSkew proactively refreshes tokens expiring within this window.
+	RefreshSkew = 60 * time.Second
+
+	// DeviceGrantType is the RFC 8628 grant_type for OAuth 2.0 Device Authorization Grant.
+	DeviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
+
+	// Stable OAuth error codes surfaced to CLI commands.
+	ErrCodeAuthExpired  = "AUTH_EXPIRED"
+	ErrCodeAccessDenied = "ACCESS_DENIED"
+	ErrCodeOAuthError   = "OAUTH_ERROR"
+)
+
+// ErrNotLoggedIn is returned when no local OAuth token exists for the requested origin.
+var ErrNotLoggedIn = errors.New("no OAuth session found")
+
+// AuthError represents a structured OAuth failure with a stable code and suggestion.
+// Error messages never contain raw access or refresh tokens.
+type AuthError struct {
+	CodeStr    string
+	StatusCode int
+	Message    string
+	Suggestion string
+}
+
+func (e *AuthError) Error() string {
+	return e.Message
+}
+
+// Code returns the stable machine-readable error code.
+func (e *AuthError) Code() string {
+	if e.CodeStr != "" {
+		return e.CodeStr
+	}
+	return ErrCodeOAuthError
+}
+
+// UserInfo holds account metadata returned by GET /oauth/userinfo.
+type UserInfo struct {
+	Sub          string   `json:"sub,omitempty"`
+	UserID       string   `json:"user_id,omitempty"`
+	Email        string   `json:"email,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Plan         string   `json:"plan,omitempty"`
+	Tier         string   `json:"tier,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+	Scope        string   `json:"scope,omitempty"`
+	HistoryLimit string   `json:"history_limit,omitempty"`
+	HistoryDays  int      `json:"history_days,omitempty"`
+}
+
+// EffectiveUserID returns user_id falling back to OIDC sub.
+func (u *UserInfo) EffectiveUserID() string {
+	if u == nil {
+		return ""
+	}
+	if strings.TrimSpace(u.UserID) != "" {
+		return strings.TrimSpace(u.UserID)
+	}
+	return strings.TrimSpace(u.Sub)
+}
+
+// EffectivePlan returns plan falling back to tier.
+func (u *UserInfo) EffectivePlan() string {
+	if u == nil {
+		return ""
+	}
+	if strings.TrimSpace(u.Plan) != "" {
+		return strings.TrimSpace(u.Plan)
+	}
+	return strings.TrimSpace(u.Tier)
+}
+
+// EffectiveScopes returns scopes normalized as a slice of non-empty tokens.
+func (u *UserInfo) EffectiveScopes() []string {
+	if u == nil {
+		return nil
+	}
+	if len(u.Scopes) > 0 {
+		out := make([]string, 0, len(u.Scopes))
+		for _, s := range u.Scopes {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	}
+	return SplitScopes(u.Scope)
+}
+
+// SplitScopes parses a space-separated OAuth scope string into distinct tokens.
+func SplitScopes(scope string) []string {
+	fields := strings.Fields(scope)
+	if len(fields) == 0 {
+		return nil
+	}
+	return fields
+}
+
+// BrowserLoginOptions configures the interactive browser PKCE login flow.
+type BrowserLoginOptions struct {
+	Origin         string
+	ClientID       string
+	Scope          string
+	NoBrowser      bool
+	Timeout        time.Duration
+	HTTPClient     *http.Client
+	OpenBrowser    func(string) error
+	OnAuthorizeURL func(string)
+}
+
+// DeviceCodePrompt carries the verification URL and short user code for headless login.
+type DeviceCodePrompt struct {
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete,omitempty"`
+	UserCode                string `json:"user_code"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
+// DeviceLoginOptions configures the RFC 8628 device authorization flow.
+type DeviceLoginOptions struct {
+	Origin     string
+	ClientID   string
+	Scope      string
+	HTTPClient *http.Client
+	OnPrompt   func(DeviceCodePrompt)
+	Sleep      func(context.Context, time.Duration) error
+}
+
+type tokenResponse struct {
+	AccessToken      string `json:"access_token"`
+	RefreshToken     string `json:"refresh_token"`
+	TokenType        string `json:"token_type"`
+	Scope            string `json:"scope"`
+	ExpiresIn        int64  `json:"expires_in"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+func userAgent() string {
+	return fmt.Sprintf("laevitas-cli/%s (+https://github.com/laevitas/cli)", version.Version)
+}
+
+func safeHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return DefaultHTTPClient()
+	}
+	copied := *base
+	if copied.Timeout <= 0 {
+		copied.Timeout = DefaultHTTPTimeout
+	}
+	if copied.CheckRedirect == nil {
+		copied.CheckRedirect = refuseRedirects
+	}
+	return &copied
+}
+
+func refuseRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func postFormJSON(ctx context.Context, endpoint string, form url.Values, httpClient *http.Client) (int, []byte, error) {
+	if err := ValidateEndpointURL(endpoint); err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent())
+
+	client := safeHTTPClient(httpClient)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return resp.StatusCode, nil, &AuthError{
+			CodeStr:    ErrCodeOAuthError,
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("OAuth endpoint returned unexpected redirect (HTTP %d); redirects are refused.", resp.StatusCode),
+			Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL points directly to the API origin.",
+		}
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, body, nil
+}
+
+func parseTokenResponse(status int, body []byte) (*tokenResponse, error) {
+	var tr tokenResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		if status >= 400 {
+			return nil, fmt.Errorf("token endpoint returned HTTP %d", status)
+		}
+		return nil, fmt.Errorf("invalid token response: %w", err)
+	}
+	return &tr, nil
+}

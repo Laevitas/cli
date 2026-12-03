@@ -55,7 +55,7 @@ prediction markets, analytics, instruments, and live streams.
 
 Data sourced from Laevitas REST and WebSocket APIs across supported venues.
 
-  Authenticate:  laevitas config init
+  Authenticate:  laevitas login  (or laevitas config init)
   Quick start:   laevitas futures snapshot --currency BTC
   Agent mode:    laevitas perps carry BTCUSDT -o json | jq '.data[0]'
   Discover:      laevitas commands -o json    (full command manifest)
@@ -149,6 +149,9 @@ var versionCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(agent.Cmd)
 	rootCmd.AddCommand(ask.Cmd)
+	rootCmd.AddCommand(loginCmd)
+	rootCmd.AddCommand(logoutCmd)
+	rootCmd.AddCommand(whoamiCmd)
 	// Set RunE here (not in the var declaration) to avoid an init cycle
 	// between rootCmd and runInteractive, which references rootCmd.
 	rootCmd.RunE = func(cmd *cobra.Command, args []string) error {

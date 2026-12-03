@@ -32,6 +32,7 @@ import (
 	"github.com/laevitas/cli/internal/api"
 	"github.com/laevitas/cli/internal/cmdutil"
 	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/output"
 	"github.com/laevitas/cli/internal/version"
 )
@@ -67,6 +68,7 @@ type doctorEnv struct {
 	ConfigPath          string `json:"config_path"`
 	ConfigSource        string `json:"config_source"`         // "file" | "env" | "default"
 	APIKeySource        string `json:"api_key_source"`        // "env" | "config" | "none"
+	OAuthSession        string `json:"oauth_session"`         // "present" | "none"
 	InternalTokenSource string `json:"internal_token_source"` // "env" | "none"
 	WalletKeySource     string `json:"wallet_key_source"`     // "env" | "config" | "none"
 	Platform            string `json:"platform"`              // GOOS/GOARCH
@@ -237,6 +239,11 @@ func buildDoctorEnv() doctorEnv {
 		internalTokenSource = "env"
 	}
 
+	oauthSession := "none"
+	if cfg, err := cmdutil.LoadConfig(); err == nil && oauth.HasToken(cfg.BaseURL) {
+		oauthSession = "present"
+	}
+
 	walletKeySource := "none"
 	if os.Getenv("LAEVITAS_WALLET_KEY") != "" {
 		walletKeySource = "env"
@@ -259,6 +266,7 @@ func buildDoctorEnv() doctorEnv {
 		ConfigPath:          cfgPath,
 		ConfigSource:        configSource,
 		APIKeySource:        apiKeySource,
+		OAuthSession:        oauthSession,
 		InternalTokenSource: internalTokenSource,
 		WalletKeySource:     walletKeySource,
 		Platform:            fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
@@ -378,11 +386,22 @@ func checkAPIKeyPresent(cfg *config.Config) doctorCheck {
 		}
 	}
 	if cfg.APIKey == "" {
+		if tok, err := oauth.LoadToken(cfg.BaseURL); err == nil && tok != nil {
+			detail := "OAuth session configured (run `laevitas whoami` for details); API key not required"
+			if tok.Email != "" {
+				detail = fmt.Sprintf("OAuth session configured (%s); API key not required", tok.Email)
+			}
+			return doctorCheck{
+				Name:   "api_key_present",
+				Status: statusPass,
+				Detail: detail,
+			}
+		}
 		return doctorCheck{
 			Name:        "api_key_present",
 			Status:      statusSkip,
-			Detail:      "no API key configured",
-			Remediation: `export LAEVITAS_API_KEY=<key>  OR  laevitas config set api_key <key>`,
+			Detail:      "no OAuth session or API key configured",
+			Remediation: `laevitas login  OR  export LAEVITAS_API_KEY=<key>  OR  laevitas config set api_key <key>`,
 		}
 	}
 	source := "config"
@@ -452,9 +471,11 @@ func checkAPIKeyValid(cfg *config.Config, presenceStatus checkStatus) doctorChec
 		// Distinguish auth failures from network/server hiccups.
 		msg := err.Error()
 		remediation := ""
-		if strings.Contains(msg, "401") || strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "unauthor") || strings.Contains(strings.ToLower(msg), "internal service") {
+		if strings.Contains(msg, "401") || strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "unauthor") || strings.Contains(strings.ToLower(msg), "internal service") || strings.Contains(strings.ToLower(msg), "oauth") {
 			if cfg.InternalToken != "" {
 				remediation = "verify LAEVITAS_INTERNAL_TOKEN and --base-url / LAEVITAS_API_BASE_URL (must target an internal cluster or loopback host)"
+			} else if cfg.APIKey == "" && oauth.HasToken(cfg.BaseURL) {
+				remediation = "re-authenticate: laevitas login (or laevitas login --device)"
 			} else {
 				remediation = "rotate or refresh: laevitas config set api_key <new-key>"
 			}
@@ -467,10 +488,14 @@ func checkAPIKeyValid(cfg *config.Config, presenceStatus checkStatus) doctorChec
 			DurationMs:  dur,
 		}
 	}
+	authLabel := "authenticated"
+	if client.LastMeta.PaymentMethod == api.PaymentMethodOAuth {
+		authLabel = "authenticated via OAuth"
+	}
 	return doctorCheck{
 		Name:       "api_key_valid",
 		Status:     statusPass,
-		Detail:     fmt.Sprintf("authenticated (1 instrument fetched, %dms)", dur),
+		Detail:     fmt.Sprintf("%s (1 instrument fetched, %dms)", authLabel, dur),
 		DurationMs: dur,
 	}
 }
@@ -488,6 +513,13 @@ func checkWSGateway(cfg *config.Config, presenceStatus checkStatus) doctorCheck 
 			Name:   "ws_gateway",
 			Status: statusSkip,
 			Detail: "skipped (internal-token mode covers REST only; WebSocket gateway requires an API key)",
+		}
+	}
+	if cfg != nil && cfg.APIKey == "" && oauth.HasToken(cfg.BaseURL) {
+		return doctorCheck{
+			Name:   "ws_gateway",
+			Status: statusSkip,
+			Detail: "skipped (OAuth login covers REST and ask; WebSocket gateway requires an API key)",
 		}
 	}
 	// Skipping the actual WebSocket dial in v0.9.0 — wsclient.Dial

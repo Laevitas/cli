@@ -14,7 +14,7 @@ This skill front-loads the few things that actually trip agents up. The detail l
 1. **Always pass `-o json` (or set `LAEVITAS_AGENT=1`) for REST**, then read `.success` *before* `.data` or `.error`. The payload is enveloped: success is `{success:true, data, meta}`, failure is `{success:false, error}`. Reading `.data[0]` without checking `.success` silently yields `null` on an error. **All errors (including invalid flags, unknown commands, and non-TTY refusals) print structured JSON to stdout** with stable `.error.code` and `.error.suggestion`, so one jq pipeline handles both paths.
    *Why:* the envelope is the contract. Branching on `.error.code` (stable) rather than `.error.message` (prose, may change) is what makes automation survive server updates. Setting `LAEVITAS_AGENT=1` defaults output to JSON, enables `--verified-only` metric filtering, and suppresses decorative stderr output.
 
-2. **Never run interactive commands in non-TTY scripts.** Bare `laevitas`, `config init`, `wallet init` (without `--generate`), and `watch` refuse non-TTY execution immediately with `INTERACTIVE_REQUIRED` and an exact non-interactive suggestion. Always invoke a subcommand directly: `laevitas <group> <subcommand> … -o json`.
+2. **Never run interactive commands in non-TTY scripts.** Bare `laevitas`, `login` (without `--device`), `config init`, `wallet init` (without `--generate`), and `watch` refuse non-TTY execution immediately with `INTERACTIVE_REQUIRED` and an exact non-interactive suggestion. Always invoke a subcommand directly: `laevitas <group> <subcommand> … -o json`.
 
 3. **Discover instrument names before fetching time-series.** Instrument identifiers are exchange-specific and the canonical form is whatever the catalog returns (`BTC-PERPETUAL` on Deribit, `BTCUSDT` on Binance, `BTC-27MAR26-70000-C` for an option). Don't invent them — list first: `laevitas <group> catalog …` or `laevitas instruments list …`. For single-instrument point-in-time reads (live mark, IV, Greeks, OI), pass `--instrument <name>` directly to `options snapshot`, `futures snapshot`, `perps snapshot`, or `spot snapshot`.
    *Why:* a guessed name returns `NOT_FOUND`; the catalog is the source of truth and also tells you which exchange lists what.
@@ -29,9 +29,12 @@ When an endpoint returns field-level verification status (`meta.verification`), 
 - With `--verified-only` or `LAEVITAS_AGENT=1`, unverified fields (`false`) are recursively stripped from `.data` and listed in `.meta.withheld_fields`. Never fabricate values for withheld fields.
 - Without `--verified-only` in human table mode, unverified columns are marked with `*` and listed in the table footer.
 
-## Natural-language analyst (`laevitas ask`)
+## Account login & natural-language analyst (`laevitas login`, `whoami`, `logout`, `ask`)
 
-For interactive humans with a Laevitas dashboard account login (`LAEVITAS_ACCESS_TOKEN` or `~/.config/laevitas/session.json`), `laevitas ask "<question>"` sends questions to your Laevitas AI analyst via `https://be.laevitas.ch` (override with `--backend-url` or `LAEVITAS_BACKEND_URL`) with `--follow-up`, `--session`, `--agent`, and `-o json`. Autonomous data-fetching agents should stick to `laevitas commands --read-only` (which excludes `ask`).
+- **`laevitas login`** signs in to your Laevitas account via OAuth 2.0 (browser PKCE by default; pass `--no-browser` to print the link or `--device` for headless/SSH/CI machines). A single login grants `read`, `ask`, and `offline_access` scopes with automatic token refresh, authenticating both market-data REST commands and `laevitas ask`. Tokens are stored per API origin with `0600` permissions in `~/.config/laevitas/` (never in `config.json`) and are never printed.
+- **`laevitas whoami [-o json]`** shows the active auth method (`oauth`, `api-key`, `internal`, or `wallet`), account email/user ID, plan, scopes, history limit, and token expiry.
+- **`laevitas logout [-o json]`** revokes tokens at `/oauth/revoke` and deletes the local OAuth token file for the active API origin.
+- **`laevitas ask "<question>"`** sends questions to your Laevitas AI analyst via `https://be.laevitas.ch` (override with `--backend-url` or `LAEVITAS_BACKEND_URL`) using your unified OAuth session first (falling back to `LAEVITAS_ACCESS_TOKEN` or legacy `~/.config/laevitas/session.json`). It supports `--follow-up`, `--session`, `--agent`, and `-o json`, and never uses API keys or internal tokens. Autonomous data-fetching agents should stick to `laevitas commands --read-only` (which excludes `login`, `logout`, `whoami`, and `ask`).
 
 ## Wallet agent access
 

@@ -1,0 +1,601 @@
+package oauth
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestPKCEGenerationAndValidation(t *testing.T) {
+	p1, err := GeneratePKCE()
+	if err != nil {
+		t.Fatalf("GeneratePKCE failed: %v", err)
+	}
+	p2, err := GeneratePKCE()
+	if err != nil {
+		t.Fatalf("GeneratePKCE second call failed: %v", err)
+	}
+
+	if len(p1.Verifier) != 43 {
+		t.Fatalf("Verifier length = %d, want 43 (32 random bytes base64url)", len(p1.Verifier))
+	}
+	if len(p1.State) != 43 {
+		t.Fatalf("State length = %d, want 43", len(p1.State))
+	}
+	if p1.Method != "S256" {
+		t.Fatalf("Method = %q, want S256", p1.Method)
+	}
+	if p1.Verifier == p2.Verifier || p1.State == p2.State {
+		t.Fatal("PKCE verifier and state must be unique per invocation")
+	}
+
+	sum := sha256.Sum256([]byte(p1.Verifier))
+	wantChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	if p1.Challenge != wantChallenge {
+		t.Fatalf("Challenge = %q, want %q", p1.Challenge, wantChallenge)
+	}
+
+	if !ValidateState(p1.State, p1.State) {
+		t.Fatal("ValidateState failed on matching state")
+	}
+	if ValidateState(p1.State, p2.State) || ValidateState("", "") || ValidateState(p1.State, "") {
+		t.Fatal("ValidateState must reject mismatched or empty state")
+	}
+}
+
+func TestLoopbackRedirectAndOriginValidation(t *testing.T) {
+	validRedirects := []string{
+		"http://127.0.0.1:54321/callback",
+		"http://[::1]:54321/callback",
+	}
+	for _, r := range validRedirects {
+		if err := ValidateLoopbackRedirectURI(r); err != nil {
+			t.Fatalf("expected valid loopback redirect %q, got %v", r, err)
+		}
+	}
+
+	invalidRedirects := []string{
+		"https://127.0.0.1:54321/callback",
+		"http://127.0.0.1/callback",
+		"http://127.0.0.1:0/callback",
+		"http://127.0.0.1:54321/other",
+		"http://example.com:54321/callback",
+		"http://127.0.0.1:54321/callback?x=1",
+		"http://user@127.0.0.1:54321/callback",
+	}
+	for _, r := range invalidRedirects {
+		if err := ValidateLoopbackRedirectURI(r); err == nil {
+			t.Fatalf("expected invalid loopback redirect %q to fail", r)
+		}
+	}
+
+	for _, okOrigin := range []string{
+		"https://apiv2.laevitas.ch",
+		"http://localhost:8080",
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080",
+	} {
+		if _, err := CanonicalOrigin(okOrigin); err != nil {
+			t.Fatalf("expected valid origin %q, got %v", okOrigin, err)
+		}
+	}
+
+	for _, badOrigin := range []string{
+		"http://apiv2.laevitas.ch",
+		"http://evil.example",
+		"https://user:pass@apiv2.laevitas.ch",
+		"https://apiv2.laevitas.ch/api/v1",
+		"https://apiv2.laevitas.ch?x=1",
+	} {
+		if _, err := CanonicalOrigin(badOrigin); err == nil {
+			t.Fatalf("expected invalid origin %q to fail", badOrigin)
+		}
+	}
+}
+
+func TestDiscoverRefusesRedirectsAndMergesEndpoints(t *testing.T) {
+	t.Run("refuses 307 redirect", func(t *testing.T) {
+		targetHits := 0
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits++
+		}))
+		defer target.Close()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+		}))
+		defer srv.Close()
+
+		_, err := Discover(context.Background(), srv.URL, nil)
+		if err == nil {
+			t.Fatal("expected Discover to refuse redirect")
+		}
+		if targetHits != 0 {
+			t.Fatalf("redirect target was contacted %d times", targetHits)
+		}
+	})
+
+	t.Run("merges well-known metadata over defaults", func(t *testing.T) {
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.well-known/oauth-authorization-server" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"authorization_endpoint": srvURL + "/custom/authorize",
+					"token_endpoint":         srvURL + "/custom/token",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		meta, err := Discover(context.Background(), srv.URL, nil)
+		if err != nil {
+			t.Fatalf("Discover failed: %v", err)
+		}
+		if meta.AuthorizationEndpoint != srv.URL+"/custom/authorize" {
+			t.Fatalf("AuthorizationEndpoint = %q", meta.AuthorizationEndpoint)
+		}
+		if meta.TokenEndpoint != srv.URL+"/custom/token" {
+			t.Fatalf("TokenEndpoint = %q", meta.TokenEndpoint)
+		}
+		if meta.UserInfoEndpoint != srv.URL+"/oauth/userinfo" {
+			t.Fatalf("UserInfoEndpoint fallback = %q", meta.UserInfoEndpoint)
+		}
+	})
+}
+
+func TestStorePermissionsAndPerOriginFilename(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("LAEVITAS_CONFIG_DIR", cfgDir)
+
+	origin := "https://apiv2.laevitas.ch"
+	tok := &Token{
+		Origin:       origin,
+		ClientID:     DefaultClientID,
+		AccessToken:  "access-secret-123",
+		RefreshToken: "refresh-secret-456",
+		Scope:        DefaultScope,
+		ExpiresAt:    time.Now().UTC().Add(1 * time.Hour).Truncate(time.Second),
+		Email:        "trader@laevitas.ch",
+		UserID:       "usr_42",
+		Plan:         "pro",
+	}
+
+	if err := SaveToken(tok); err != nil {
+		t.Fatalf("SaveToken failed: %v", err)
+	}
+
+	sum := sha256.Sum256([]byte(origin))
+	wantName := "oauth-" + hex.EncodeToString(sum[:])[:16] + ".json"
+	wantPath := filepath.Join(cfgDir, wantName)
+
+	gotPath, err := TokenPath(origin)
+	if err != nil {
+		t.Fatalf("TokenPath failed: %v", err)
+	}
+	if gotPath != wantPath {
+		t.Fatalf("TokenPath = %q, want %q", gotPath, wantPath)
+	}
+
+	info, err := os.Stat(wantPath)
+	if err != nil {
+		t.Fatalf("expected token file at %s: %v", wantPath, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("token file mode = %o, want 0600", info.Mode().Perm())
+	}
+
+	// Ensure config.json was never touched.
+	if _, err := os.Stat(filepath.Join(cfgDir, "config.json")); !os.IsNotExist(err) {
+		t.Fatal("SaveToken must never create or write config.json")
+	}
+
+	loaded, err := LoadToken(origin)
+	if err != nil {
+		t.Fatalf("LoadToken failed: %v", err)
+	}
+	if loaded.AccessToken != tok.AccessToken || loaded.RefreshToken != tok.RefreshToken || loaded.Email != tok.Email || loaded.Plan != tok.Plan {
+		t.Fatalf("loaded token mismatch: %+v", loaded)
+	}
+
+	// Different origin must not load this token.
+	if HasToken("https://dev.laevitas.ch") {
+		t.Fatal("HasToken must isolate tokens per origin")
+	}
+}
+
+func TestLoginBrowserPKCEAndStateValidation(t *testing.T) {
+	t.Run("success flow validates PKCE challenge, exchanges code, populates userinfo, persists 0600", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		t.Setenv("LAEVITAS_CONFIG_DIR", cfgDir)
+
+		var (
+			mu            sync.Mutex
+			seenChallenge string
+			seenVerifier  string
+			seenRedirect  string
+		)
+
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/.well-known/oauth-authorization-server":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"authorization_endpoint": srv.URL + "/oauth/authorize",
+					"token_endpoint":         srv.URL + "/oauth/token",
+					"userinfo_endpoint":      srv.URL + "/oauth/userinfo",
+				})
+			case "/oauth/token":
+				_ = r.ParseForm()
+				if r.FormValue("grant_type") != "authorization_code" {
+					t.Errorf("grant_type = %q", r.FormValue("grant_type"))
+				}
+				if r.FormValue("client_id") != DefaultClientID {
+					t.Errorf("client_id = %q", r.FormValue("client_id"))
+				}
+				if r.FormValue("code") != "auth-code-xyz" {
+					t.Errorf("code = %q", r.FormValue("code"))
+				}
+				mu.Lock()
+				seenVerifier = r.FormValue("code_verifier")
+				seenRedirect = r.FormValue("redirect_uri")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "browser-access-token",
+					"refresh_token": "browser-refresh-token",
+					"scope":         DefaultScope,
+					"expires_in":    3600,
+				})
+			case "/oauth/userinfo":
+				if r.Header.Get("Authorization") != "Bearer browser-access-token" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sub":           "user-101",
+					"email":         "alice@laevitas.ch",
+					"plan":          "enterprise",
+					"history_limit": "unlimited",
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		tok, err := LoginBrowser(context.Background(), BrowserLoginOptions{
+			Origin:    srv.URL,
+			NoBrowser: false,
+			Timeout:   10 * time.Second,
+			OpenBrowser: func(authURL string) error {
+				u, parseErr := url.Parse(authURL)
+				if parseErr != nil {
+					t.Errorf("invalid authorize URL: %v", parseErr)
+					return nil
+				}
+				q := u.Query()
+				if q.Get("response_type") != "code" || q.Get("code_challenge_method") != "S256" || q.Get("client_id") != DefaultClientID {
+					t.Errorf("unexpected authorize params: %v", q)
+				}
+				if q.Get("scope") != DefaultScope {
+					t.Errorf("scope = %q, want %q", q.Get("scope"), DefaultScope)
+				}
+				mu.Lock()
+				seenChallenge = q.Get("code_challenge")
+				mu.Unlock()
+
+				callbackURL := q.Get("redirect_uri") + "?code=auth-code-xyz&state=" + url.QueryEscape(q.Get("state"))
+				go func() {
+					resp, reqErr := http.Get(callbackURL)
+					if reqErr == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("LoginBrowser failed: %v", err)
+		}
+
+		mu.Lock()
+		gotChallenge, gotVerifier, gotRedirect := seenChallenge, seenVerifier, seenRedirect
+		mu.Unlock()
+
+		if ComputeS256Challenge(gotVerifier) != gotChallenge {
+			t.Fatalf("PKCE S256 mismatch: challenge=%q verifier=%q", gotChallenge, gotVerifier)
+		}
+		if err := ValidateLoopbackRedirectURI(gotRedirect); err != nil {
+			t.Fatalf("redirect URI not loopback: %v", err)
+		}
+		if tok.AccessToken != "browser-access-token" || tok.RefreshToken != "browser-refresh-token" {
+			t.Fatalf("unexpected tokens: %+v", tok)
+		}
+		if tok.Email != "alice@laevitas.ch" || tok.UserID != "user-101" || tok.Plan != "enterprise" {
+			t.Fatalf("userinfo not populated: %+v", tok)
+		}
+
+		stored, err := LoadToken(srv.URL)
+		if err != nil || stored.AccessToken != "browser-access-token" {
+			t.Fatalf("token not persisted: err=%v stored=%+v", err, stored)
+		}
+	})
+
+	t.Run("rejects mismatched state on callback", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		_, err := LoginBrowser(context.Background(), BrowserLoginOptions{
+			Origin:  srv.URL,
+			Timeout: 5 * time.Second,
+			OpenBrowser: func(authURL string) error {
+				u, _ := url.Parse(authURL)
+				cb := u.Query().Get("redirect_uri") + "?code=stolen-code&state=wrong-state"
+				go func() {
+					resp, reqErr := http.Get(cb)
+					if reqErr == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+				return nil
+			},
+		})
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "state") {
+			t.Fatalf("expected state mismatch error, got %v", err)
+		}
+		if HasToken(srv.URL) {
+			t.Fatal("token must not be saved after state mismatch")
+		}
+	})
+}
+
+func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
+	t.Run("authorization_pending -> slow_down -> token success", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+		pollCount := 0
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/.well-known/oauth-authorization-server":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"device_authorization_endpoint": srv.URL + "/oauth/device/code",
+					"token_endpoint":                srv.URL + "/oauth/token",
+					"userinfo_endpoint":             srv.URL + "/oauth/userinfo",
+				})
+			case "/oauth/device/code":
+				_ = r.ParseForm()
+				if r.FormValue("client_id") != DefaultClientID || r.FormValue("scope") != DefaultScope {
+					t.Errorf("unexpected device/code form: %v", r.Form)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"device_code":      "dev-code-123",
+					"user_code":        "ABCD-EFGH",
+					"verification_uri": srv.URL + "/device",
+					"expires_in":       300,
+					"interval":         2,
+				})
+			case "/oauth/token":
+				_ = r.ParseForm()
+				if r.FormValue("grant_type") != DeviceGrantType || r.FormValue("device_code") != "dev-code-123" {
+					t.Errorf("unexpected device poll form: %v", r.Form)
+				}
+				pollCount++
+				w.Header().Set("Content-Type", "application/json")
+				switch pollCount {
+				case 1:
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"authorization_pending"}`))
+				case 2:
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"slow_down"}`))
+				default:
+					_, _ = w.Write([]byte(`{"access_token":"dev-access-tok","refresh_token":"dev-refresh-tok","scope":"read ask offline_access","expires_in":3600}`))
+				}
+			case "/oauth/userinfo":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"user_id":"usr-dev","email":"dev@laevitas.ch","plan":"pro"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		var sleeps []time.Duration
+		var gotPrompt DeviceCodePrompt
+		tok, err := LoginDevice(context.Background(), DeviceLoginOptions{
+			Origin: srv.URL,
+			OnPrompt: func(p DeviceCodePrompt) {
+				gotPrompt = p
+			},
+			Sleep: func(_ context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("LoginDevice failed: %v", err)
+		}
+		if gotPrompt.UserCode != "ABCD-EFGH" || gotPrompt.VerificationURI != srv.URL+"/device" {
+			t.Fatalf("unexpected prompt: %+v", gotPrompt)
+		}
+		if pollCount != 3 {
+			t.Fatalf("pollCount = %d, want 3", pollCount)
+		}
+		if len(sleeps) != 3 || sleeps[0] != 2*time.Second || sleeps[1] != 2*time.Second || sleeps[2] != 7*time.Second {
+			t.Fatalf("unexpected sleep intervals (slow_down should add 5s): %v", sleeps)
+		}
+		if tok.AccessToken != "dev-access-tok" || tok.Email != "dev@laevitas.ch" {
+			t.Fatalf("unexpected token: %+v", tok)
+		}
+		if !HasToken(srv.URL) {
+			t.Fatal("device login did not persist token file")
+		}
+	})
+
+	t.Run("expired_token and access_denied errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			oauthErr string
+			wantCode string
+		}{
+			{"expired_token", ErrCodeAuthExpired},
+			{"access_denied", ErrCodeAccessDenied},
+		} {
+			t.Run(tc.oauthErr, func(t *testing.T) {
+				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+				var srv *httptest.Server
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/oauth/device/code":
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"device_code":      "dev-err",
+							"user_code":        "WXYZ-1234",
+							"verification_uri": srv.URL + "/device",
+							"expires_in":       60,
+							"interval":         1,
+						})
+					case "/oauth/token":
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"error":"` + tc.oauthErr + `"}`))
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer srv.Close()
+
+				_, err := LoginDevice(context.Background(), DeviceLoginOptions{
+					Origin: srv.URL,
+					Sleep:  func(_ context.Context, _ time.Duration) error { return nil },
+				})
+				var authErr *AuthError
+				if !errors.As(err, &authErr) || authErr.Code() != tc.wantCode {
+					t.Fatalf("got err=%v, want AuthError with code %s", err, tc.wantCode)
+				}
+			})
+		}
+	})
+}
+
+func TestAutoRefreshRotationRevokeAndWhoAmI(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+	var revoked []string
+	refreshCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			_ = r.ParseForm()
+			if r.FormValue("grant_type") != "refresh_token" {
+				t.Errorf("grant_type = %q", r.FormValue("grant_type"))
+			}
+			refreshCalls++
+			if r.FormValue("refresh_token") == "old-refresh" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600}`))
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"refresh token revoked"}`))
+		case "/oauth/userinfo":
+			if r.Header.Get("Authorization") != "Bearer rotated-access" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"user_id":"u-99","email":"ops@laevitas.ch","plan":"pro","scopes":["read","ask","offline_access"],"history_limit":"3y"}`))
+		case "/oauth/revoke":
+			_ = r.ParseForm()
+			revoked = append(revoked, r.FormValue("token_type_hint")+":"+r.FormValue("token"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Seed token expiring in 30s (within 60s refresh skew).
+	if err := SaveToken(&Token{
+		Origin:       srv.URL,
+		ClientID:     DefaultClientID,
+		AccessToken:  "expiring-access",
+		RefreshToken: "old-refresh",
+		Scope:        DefaultScope,
+		ExpiresAt:    time.Now().UTC().Add(30 * time.Second),
+	}); err != nil {
+		t.Fatalf("SaveToken failed: %v", err)
+	}
+
+	gotAccess, err := ValidAccessToken(context.Background(), srv.URL, nil)
+	if err != nil {
+		t.Fatalf("ValidAccessToken failed: %v", err)
+	}
+	if gotAccess != "rotated-access" || refreshCalls != 1 {
+		t.Fatalf("gotAccess=%q refreshCalls=%d", gotAccess, refreshCalls)
+	}
+
+	persisted, err := LoadToken(srv.URL)
+	if err != nil || persisted.RefreshToken != "rotated-refresh" {
+		t.Fatalf("rotated refresh token not persisted: err=%v persisted=%+v", err, persisted)
+	}
+
+	info, err := WhoAmI(context.Background(), srv.URL, gotAccess, nil)
+	if err != nil {
+		t.Fatalf("WhoAmI failed: %v", err)
+	}
+	if info.Email != "ops@laevitas.ch" || info.EffectiveUserID() != "u-99" || info.EffectivePlan() != "pro" || info.HistoryLimit != "3y" {
+		t.Fatalf("unexpected WhoAmI response: %+v", info)
+	}
+
+	// RevokeAndClear must revoke both refresh_token and access_token and delete file.
+	if err := RevokeAndClear(context.Background(), srv.URL, nil); err != nil {
+		t.Fatalf("RevokeAndClear failed: %v", err)
+	}
+	if HasToken(srv.URL) {
+		t.Fatal("expected local OAuth token file to be deleted after RevokeAndClear")
+	}
+	if len(revoked) != 2 || revoked[0] != "refresh_token:rotated-refresh" || revoked[1] != "access_token:rotated-access" {
+		t.Fatalf("unexpected revoke calls: %v", revoked)
+	}
+
+	// Expired refresh token must return AUTH_EXPIRED.
+	if err := SaveToken(&Token{
+		Origin:       srv.URL,
+		ClientID:     DefaultClientID,
+		AccessToken:  "dead-access",
+		RefreshToken: "dead-refresh",
+		ExpiresAt:    time.Now().UTC().Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ValidAccessToken(context.Background(), srv.URL, nil)
+	var authErr *AuthError
+	if !errors.As(err, &authErr) || authErr.Code() != ErrCodeAuthExpired {
+		t.Fatalf("expected AUTH_EXPIRED, got %v", err)
+	}
+}

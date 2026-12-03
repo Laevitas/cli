@@ -22,6 +22,7 @@ import (
 	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/cmdutil"
 	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/output"
 	"github.com/laevitas/cli/internal/version"
 )
@@ -54,15 +55,16 @@ type AskResult struct {
 
 // Options controls a single `laevitas ask` execution.
 type Options struct {
-	Question   string
-	AgentID    string
-	SessionID  string
-	FollowUp   bool
-	BackendURL string
-	JSONOutput bool
-	HTTPClient *http.Client
-	Out        io.Writer
-	ErrOut     io.Writer
+	Question    string
+	AgentID     string
+	SessionID   string
+	FollowUp    bool
+	BackendURL  string
+	OAuthOrigin string
+	JSONOutput  bool
+	HTTPClient  *http.Client
+	Out         io.Writer
+	ErrOut      io.Writer
 }
 
 type storedSession struct {
@@ -92,9 +94,10 @@ var Cmd = &cobra.Command{
 	Long: `Send a natural-language question to your Laevitas AI assistant via the
 Laevitas backend and stream the verified response in your terminal.
 
-Authentication uses your Laevitas dashboard account login (LAEVITAS_ACCESS_TOKEN
-or ~/.config/laevitas/session.json with automatic refresh). API keys and internal
-service tokens are never used by this command.
+Authentication uses your unified Laevitas OAuth login (` + "`laevitas login`" + ` or
+` + "`laevitas login --device`" + `) with automatic token refresh, falling back to
+LAEVITAS_ACCESS_TOKEN or legacy ~/.config/laevitas/session.json. API keys and
+internal service tokens are never used by this command.
 
 Use --follow-up to continue your most recent CLI conversation, or --session to
 target a specific conversation ID. Pass -o json for a structured envelope.`,
@@ -204,7 +207,8 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 		}
 	}
 
-	auth, err := loadUserAuth(ctx, httpClient, backendURL)
+	oauthOrigin := resolveOAuthOrigin(opts.OAuthOrigin)
+	auth, err := resolveAccessToken(ctx, httpClient, oauthOrigin, backendURL)
 	if err != nil {
 		return nil, err
 	}
@@ -278,10 +282,38 @@ type userAuth struct {
 	accessToken  string
 	refreshToken string
 	fromEnv      bool
+	fromOAuth    bool
+	oauthOrigin  string
 	refreshed    bool
 }
 
-func loadUserAuth(ctx context.Context, httpClient *http.Client, backendURL string) (*userAuth, error) {
+func resolveOAuthOrigin(explicit string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if cfg, err := cmdutil.LoadConfig(); err == nil && cfg != nil && strings.TrimSpace(cfg.BaseURL) != "" {
+		return strings.TrimRight(cfg.BaseURL, "/")
+	}
+	return config.DefaultBaseURL
+}
+
+func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigin, backendURL string) (*userAuth, error) {
+	// 1. Unified OAuth session (matching the active API v2 origin, auto-refreshed via /oauth/token).
+	var oauthErr error
+	if !browser.Enabled && strings.TrimSpace(oauthOrigin) != "" && oauth.HasToken(oauthOrigin) {
+		tok, err := oauth.RefreshAccessToken(ctx, oauthOrigin, httpClient, false)
+		if err == nil && tok != nil && strings.TrimSpace(tok.AccessToken) != "" {
+			return &userAuth{
+				accessToken:  tok.AccessToken,
+				refreshToken: tok.RefreshToken,
+				fromOAuth:    true,
+				oauthOrigin:  tok.Origin,
+			}, nil
+		}
+		oauthErr = err
+	}
+
+	// 2. Explicit LAEVITAS_ACCESS_TOKEN environment override.
 	if tok := strings.TrimSpace(os.Getenv("LAEVITAS_ACCESS_TOKEN")); tok != "" {
 		return &userAuth{accessToken: tok, fromEnv: true}, nil
 	}
@@ -289,9 +321,13 @@ func loadUserAuth(ctx context.Context, httpClient *http.Client, backendURL strin
 		return nil, askAuthRequiredError("Dashboard login session is unavailable in browser mode.")
 	}
 
+	// 3. Legacy ~/.config/laevitas/session.json fallback.
 	sess, err := readStoredSession()
 	if err != nil {
-		return nil, askAuthRequiredError("No Laevitas dashboard login session found.")
+		if oauthErr != nil {
+			return nil, askAuthRequiredError(fmt.Sprintf("OAuth session expired or invalid: %s", oauthErr))
+		}
+		return nil, askAuthRequiredError("No Laevitas account login found.")
 	}
 
 	needsRefresh := sess.AccessToken == "" || (!sess.ExpiresAt.IsZero() && time.Until(sess.ExpiresAt) <= 30*time.Second)
@@ -321,7 +357,7 @@ func askAuthRequiredError(msg string) *cmdutil.CLIError {
 		CodeStr:    cmdutil.ErrCodeAskAuthRequired,
 		StatusCode: http.StatusUnauthorized,
 		Message:    msg,
-		Suggestion: "Sign in to your Laevitas account and set LAEVITAS_ACCESS_TOKEN=<token> or store your session in ~/.config/laevitas/session.json.",
+		Suggestion: "Run `laevitas login` (or `laevitas login --device` for headless machines) to sign in with your Laevitas account.",
 	}
 }
 
@@ -517,7 +553,29 @@ func (c *askClient) doRequest(ctx context.Context, method, path string, body any
 		}
 	}
 
-	if resp.StatusCode == http.StatusUnauthorized && !c.auth.fromEnv && !c.auth.refreshed && c.auth.refreshToken != "" {
+	if resp.StatusCode == http.StatusUnauthorized && c.auth.fromOAuth && !c.auth.refreshed {
+		resp.Body.Close()
+		updated, refErr := oauth.RefreshAccessToken(ctx, c.auth.oauthOrigin, c.httpClient, true)
+		if refErr != nil {
+			return nil, askAuthRequiredError("OAuth session expired and automatic refresh failed.")
+		}
+		c.auth.accessToken = updated.AccessToken
+		c.auth.refreshToken = updated.RefreshToken
+		c.auth.refreshed = true
+
+		retryReq, err := makeReq(c.auth.accessToken)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = c.httpClient.Do(retryReq)
+		if err != nil {
+			return nil, &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskStreamError,
+				Message:    fmt.Sprintf("Retry request to %s failed: %s", c.backendURL, err),
+				Suggestion: "Check network connectivity and retry.",
+			}
+		}
+	} else if resp.StatusCode == http.StatusUnauthorized && !c.auth.fromEnv && !c.auth.fromOAuth && !c.auth.refreshed && c.auth.refreshToken != "" {
 		resp.Body.Close()
 		updated, refErr := refreshSession(ctx, c.httpClient, c.backendURL, c.auth.refreshToken)
 		if refErr != nil {

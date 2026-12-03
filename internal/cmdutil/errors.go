@@ -14,6 +14,7 @@ const (
 	ErrCodeUnknownFlag         = "UNKNOWN_FLAG"
 	ErrCodeMissingFlag         = "MISSING_FLAG"
 	ErrCodeAuthMissing         = "AUTH_MISSING"
+	ErrCodeAuthExpired         = "AUTH_EXPIRED"
 	ErrCodeInteractiveRequired = "INTERACTIVE_REQUIRED"
 	ErrCodeInvalidOutputFormat = "INVALID_OUTPUT_FORMAT"
 	ErrCodeAskAuthRequired     = "ASK_AUTH_REQUIRED"

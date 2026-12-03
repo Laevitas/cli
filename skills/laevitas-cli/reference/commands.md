@@ -154,13 +154,16 @@ laevitas predictions metadata <instrument>
 
 Instrument format: `{market-slug}-YES` or `{market-slug}-NO`. The `close` of a `-YES` market is the implied probability (0–1). Discover slugs with `predictions catalog --keyword <term>`.
 
-## AI Assistant (`laevitas ask`)
+## Account authentication & AI Assistant (`login`, `logout`, `whoami`, `ask`)
 
 ```bash
+laevitas login [--device] [--no-browser] [-o json]
+laevitas whoami [-o json]
+laevitas logout [-o json]
 laevitas ask "<question>" [--agent ID] [--session ID] [--follow-up] [--backend-url URL] [-o json]
 ```
 
-Uses your personal Laevitas dashboard login (`LAEVITAS_ACCESS_TOKEN` or `~/.config/laevitas/session.json` with automatic refresh). Never uses `LAEVITAS_API_KEY` or `LAEVITAS_INTERNAL_TOKEN`.
+`laevitas login` signs in via OAuth 2.0 (`read`, `ask`, `offline_access`) using browser PKCE or `--device` for headless environments. Both REST market-data commands and `laevitas ask` share this unified OAuth session (with automatic refresh via `/oauth/token`). `laevitas ask` falls back to `LAEVITAS_ACCESS_TOKEN` or legacy `~/.config/laevitas/session.json` and never uses `LAEVITAS_API_KEY` or `LAEVITAS_INTERNAL_TOKEN`.
 
 ## Local / setup commands (no auth)
 
@@ -169,6 +172,9 @@ laevitas version                   # current version (no leading v internally)
 laevitas commands --read-only      # intent-mapped read-only manifest (JSON default)
 laevitas agent sample --offline    # deterministic embedded synthetic sample (no network)
 laevitas doctor                    # health check: config, auth, API, WS, wallet
+laevitas login [--device]          # OAuth sign-in (browser PKCE or device flow)
+laevitas logout                    # revoke OAuth tokens and clear local session
+laevitas whoami                    # active auth method, email, plan, scopes, expiry
 laevitas config init|show|set|unset|path
 laevitas wallet show|init|set-key|unset|address|credits
 laevitas update                    # self-update from GitHub Releases

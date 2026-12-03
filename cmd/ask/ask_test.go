@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/laevitas/cli/internal/cmdutil"
+	"github.com/laevitas/cli/internal/oauth"
 )
 
 func TestAskSSEStreamingSanitizationPanelLinksAndJSONEnvelope(t *testing.T) {
@@ -391,6 +392,88 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 			if strings.Contains(stdout.String(), forbidden) || strings.Contains(res.Answer, forbidden) {
 				t.Fatalf("split private token %q leaked: stdout=%q answer=%q", forbidden, stdout.String(), res.Answer)
 			}
+		}
+	})
+
+	t.Run("unified OAuth token used over LAEVITAS_ACCESS_TOKEN and auto-refreshed via /oauth/token", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "fallback-env-token-should-not-win")
+		t.Setenv("LAEVITAS_API_KEY", "must-not-be-sent")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "must-not-be-sent-internal")
+
+		oauthRefreshCalls := 0
+		oauthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/oauth/token" {
+				_ = r.ParseForm()
+				if r.FormValue("grant_type") == "refresh_token" && r.FormValue("refresh_token") == "ask-oauth-refresh-1" {
+					oauthRefreshCalls++
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"access_token":"ask-oauth-fresh-access","refresh_token":"ask-oauth-refresh-2","expires_in":3600}`))
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer oauthServer.Close()
+
+		var seenAuth string
+		backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenAuth = r.Header.Get("Authorization")
+			if r.Header.Get("apiKey") != "" || r.Header.Get("X-Internal-Service") != "" {
+				t.Errorf("ask leaked apiKey or X-Internal-Service")
+			}
+			if seenAuth != "Bearer ask-oauth-fresh-access" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r-oauth\",\"status\":\"done\",\"text\":\"Unified OAuth OK\"}\n\n")
+		}))
+		defer backendServer.Close()
+
+		if err := oauth.SaveToken(&oauth.Token{
+			Origin:       oauthServer.URL,
+			ClientID:     oauth.DefaultClientID,
+			AccessToken:  "ask-oauth-expired-access",
+			RefreshToken: "ask-oauth-refresh-1",
+			Scope:        oauth.DefaultScope,
+			ExpiresAt:    time.Now().UTC().Add(-2 * time.Minute),
+		}); err != nil {
+			t.Fatalf("SaveToken failed: %v", err)
+		}
+
+		var out bytes.Buffer
+		res, err := Run(context.Background(), Options{
+			Question:    "Check BTC funding",
+			SessionID:   "sess-oauth",
+			BackendURL:  backendServer.URL,
+			OAuthOrigin: oauthServer.URL,
+			JSONOutput:  true,
+			Out:         &out,
+		})
+		if err != nil {
+			t.Fatalf("Run with unified OAuth failed: %v", err)
+		}
+		if oauthRefreshCalls != 1 || seenAuth != "Bearer ask-oauth-fresh-access" || res.Answer != "Unified OAuth OK" {
+			t.Fatalf("oauthRefreshCalls=%d seenAuth=%q answer=%q", oauthRefreshCalls, seenAuth, res.Answer)
+		}
+	})
+
+	t.Run("ASK_AUTH_REQUIRED suggestion points to laevitas login and --device", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+
+		_, err := Run(context.Background(), Options{
+			Question:    "hello",
+			BackendURL:  "http://127.0.0.1:1",
+			OAuthOrigin: "http://127.0.0.1:2",
+		})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired {
+			t.Fatalf("expected ASK_AUTH_REQUIRED, got %v", err)
+		}
+		if !strings.Contains(cliErr.Suggestion, "laevitas login") || !strings.Contains(cliErr.Suggestion, "--device") {
+			t.Fatalf("expected laevitas login (--device) suggestion, got %q", cliErr.Suggestion)
 		}
 	})
 }
