@@ -138,10 +138,21 @@ func TestApplyVerificationUnwrappedFlowNestedDataMetaAndPrivateScrubbing(t *test
 		t.Fatalf("unwrapped WithheldFields = %v, want [draft_skew]", res.WithheldFields)
 	}
 	outStr := string(res.Data)
-	for _, forbidden := range []string{"draft_skew", "9.1", "3.4", "issue:"} {
+	for _, forbidden := range []string{"9.1", "3.4", "issue:"} {
 		if strings.Contains(outStr, forbidden) {
 			t.Fatalf("unwrapped sanitized output leaked %q:\n%s", forbidden, outStr)
 		}
+	}
+	var unwrappedParsed map[string]json.RawMessage
+	if err := json.Unmarshal(res.Data, &unwrappedParsed); err != nil {
+		t.Fatalf("unmarshal unwrapped: %v", err)
+	}
+	if strings.Contains(string(unwrappedParsed["summary"]), "draft_skew") ||
+		strings.Contains(string(unwrappedParsed["notable_trades"]), "draft_skew") {
+		t.Fatalf("draft_skew was not stripped from unwrapped data payload:\n%s", outStr)
+	}
+	if _, hasTopMeta := unwrappedParsed["meta"]; !hasTopMeta {
+		t.Fatalf("expected metadata.verification hoisted to top-level meta:\n%s", outStr)
 	}
 
 	// 2. Nested data.meta.verification hoisted into top-level meta.
