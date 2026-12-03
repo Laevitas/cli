@@ -39,6 +39,9 @@ type Config struct {
 	WalletKey          string `json:"wallet_key,omitempty"` // EVM private key for x402 payments
 	Auth               string `json:"auth,omitempty"`       // "auto", "api-key", "oauth", "credits", or "x402"
 	InternalToken      string `json:"-"`                    // In-cluster token (env-only, never serialized)
+	APIKeyFromEnv      bool   `json:"-"`                    // True when APIKey came from LAEVITAS_API_KEY
+	AuthFromEnv        bool   `json:"-"`                    // True when Auth came from LAEVITAS_AUTH
+	BaseURLFromEnv     bool   `json:"-"`                    // True when BaseURL came from LAEVITAS_BASE_URL / LAEVITAS_API_BASE_URL
 	BrowserWallet      string `json:"-"`
 	BrowserCreditToken string `json:"-"`
 }
@@ -103,12 +106,15 @@ func Load() (*Config, error) {
 	// Env overrides
 	if v := os.Getenv("LAEVITAS_API_KEY"); v != "" {
 		cfg.APIKey = v
+		cfg.APIKeyFromEnv = true
 	}
 	if v := os.Getenv("LAEVITAS_BASE_URL"); v != "" {
 		cfg.BaseURL = v
+		cfg.BaseURLFromEnv = true
 	}
 	if v := os.Getenv("LAEVITAS_API_BASE_URL"); v != "" {
 		cfg.BaseURL = v
+		cfg.BaseURLFromEnv = true
 	}
 	if v := os.Getenv("LAEVITAS_EXCHANGE"); v != "" {
 		cfg.Exchange = v
@@ -121,6 +127,7 @@ func Load() (*Config, error) {
 	}
 	if v := os.Getenv("LAEVITAS_AUTH"); v != "" {
 		cfg.Auth = v
+		cfg.AuthFromEnv = true
 	}
 	if !browser.Enabled {
 		if v := os.Getenv("LAEVITAS_INTERNAL_TOKEN"); v != "" {

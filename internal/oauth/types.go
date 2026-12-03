@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -63,18 +64,56 @@ func (e *AuthError) Code() string {
 	return ErrCodeOAuthError
 }
 
+// NullableInt distinguishes between an omitted JSON field, an explicit JSON null,
+// and an integer value (e.g. history_months: null = unlimited, 0 = inactive, N = N months).
+type NullableInt struct {
+	Set   bool
+	Valid bool
+	Value int
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (n *NullableInt) UnmarshalJSON(data []byte) error {
+	n.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		n.Valid = false
+		n.Value = 0
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	n.Valid = true
+	n.Value = v
+	return nil
+}
+
+// MarshalJSON implements json.Marshaler.
+func (n NullableInt) MarshalJSON() ([]byte, error) {
+	if !n.Valid {
+		return []byte("null"), nil
+	}
+	return json.Marshal(n.Value)
+}
+
 // UserInfo holds account metadata returned by GET /oauth/userinfo.
 type UserInfo struct {
-	Sub          string   `json:"sub,omitempty"`
-	UserID       string   `json:"user_id,omitempty"`
-	Email        string   `json:"email,omitempty"`
-	Name         string   `json:"name,omitempty"`
-	Plan         string   `json:"plan,omitempty"`
-	Tier         string   `json:"tier,omitempty"`
-	Scopes       []string `json:"scopes,omitempty"`
-	Scope        string   `json:"scope,omitempty"`
-	HistoryLimit string   `json:"history_limit,omitempty"`
-	HistoryDays  int      `json:"history_days,omitempty"`
+	Sub           string      `json:"sub,omitempty"`
+	UserID        string      `json:"user_id,omitempty"`
+	Email         string      `json:"email,omitempty"`
+	Name          string      `json:"name,omitempty"`
+	ClientID      string      `json:"client_id,omitempty"`
+	Plan          string      `json:"plan,omitempty"`
+	Tier          string      `json:"tier,omitempty"`
+	Scopes        []string    `json:"scopes,omitempty"`
+	Scope         string      `json:"scope,omitempty"`
+	HistoryMonths NullableInt `json:"history_months"`
+	HasAPIAccess  *bool       `json:"has_api_access,omitempty"`
+	ExpiresAt     string      `json:"expires_at,omitempty"`
+	HistoryLimit  string      `json:"history_limit,omitempty"`
+	HistoryDays   int         `json:"history_days,omitempty"`
 }
 
 // EffectiveUserID returns user_id falling back to OIDC sub.
@@ -114,6 +153,30 @@ func (u *UserInfo) EffectiveScopes() []string {
 		return out
 	}
 	return SplitScopes(u.Scope)
+}
+
+// FormatHistoryLimit renders history_months (null = "unlimited", 0 = "none (inactive)",
+// > 0 = "%d months") with fallback to legacy history_limit / history_days fields.
+func (u *UserInfo) FormatHistoryLimit() string {
+	if u == nil {
+		return ""
+	}
+	if u.HistoryMonths.Set {
+		if !u.HistoryMonths.Valid {
+			return "unlimited"
+		}
+		if u.HistoryMonths.Value <= 0 {
+			return "none (inactive)"
+		}
+		return fmt.Sprintf("%d months", u.HistoryMonths.Value)
+	}
+	if s := strings.TrimSpace(u.HistoryLimit); s != "" {
+		return s
+	}
+	if u.HistoryDays > 0 {
+		return fmt.Sprintf("%d days", u.HistoryDays)
+	}
+	return ""
 }
 
 // SplitScopes parses a space-separated OAuth scope string into distinct tokens.
@@ -156,6 +219,13 @@ type DeviceLoginOptions struct {
 	Sleep      func(context.Context, time.Duration) error
 }
 
+// RevokeResult reports both local cleanup and remote revocation status.
+type RevokeResult struct {
+	HadLocalToken bool
+	RemoteRevoked bool
+	Warning       string
+}
+
 type tokenResponse struct {
 	AccessToken      string `json:"access_token"`
 	RefreshToken     string `json:"refresh_token"`
@@ -166,10 +236,40 @@ type tokenResponse struct {
 	ErrorDescription string `json:"error_description"`
 }
 
+var (
+	ansiOSCRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ansiCSIRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+)
+
+// SanitizeTerminalText removes ANSI escape sequences and ASCII control characters
+// from untrusted remote strings (e.g. OAuth error/error_description) before display.
+func SanitizeTerminalText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = ansiOSCRe.ReplaceAllString(s, "")
+	s = ansiCSIRe.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\t' || r == '\n' || r == '\r' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func userAgent() string {
 	return fmt.Sprintf("laevitas-cli/%s (+https://github.com/laevitas/cli)", version.Version)
 }
 
+// safeHTTPClient clones base (or creates a default client) and ALWAYS enforces
+// redirect refusal and a bounded timeout so credentials can never follow redirects.
 func safeHTTPClient(base *http.Client) *http.Client {
 	if base == nil {
 		return DefaultHTTPClient()
@@ -178,9 +278,7 @@ func safeHTTPClient(base *http.Client) *http.Client {
 	if copied.Timeout <= 0 {
 		copied.Timeout = DefaultHTTPTimeout
 	}
-	if copied.CheckRedirect == nil {
-		copied.CheckRedirect = refuseRedirects
-	}
+	copied.CheckRedirect = refuseRedirects
 	return &copied
 }
 
@@ -188,8 +286,8 @@ func refuseRedirects(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func postFormJSON(ctx context.Context, endpoint string, form url.Values, httpClient *http.Client) (int, []byte, error) {
-	if err := ValidateEndpointURL(endpoint); err != nil {
+func postFormJSON(ctx context.Context, endpoint, canonicalOrigin string, form url.Values, httpClient *http.Client) (int, []byte, error) {
+	if err := ValidateEndpointForOrigin(endpoint, canonicalOrigin); err != nil {
 		return 0, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))

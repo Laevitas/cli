@@ -339,8 +339,9 @@ func MustClient() (*api.Client, *config.Config) {
 		}
 	}
 
-	// Require an API key, OAuth session, wallet key, browser credit token, or internal service token.
-	if cfg.APIKey == "" && cfg.WalletKey == "" && cfg.BrowserCreditToken == "" && cfg.InternalToken == "" && !oauth.HasToken(cfg.BaseURL) {
+	// Require an internal service token, API key, wallet key, browser credit token, or OAuth session.
+	// Check InternalToken first so in-cluster mode never inspects disk OAuth files.
+	if cfg.InternalToken == "" && cfg.APIKey == "" && cfg.WalletKey == "" && cfg.BrowserCreditToken == "" && !oauth.HasToken(cfg.BaseURL) {
 		if browser.Enabled {
 			output.Errorf("Connect your browser wallet with agent login before requesting live data. Catalog and sample remain free.")
 			os.Exit(1)

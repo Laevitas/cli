@@ -41,7 +41,8 @@ func defaultMetadata(canonical string) *Metadata {
 
 // Discover fetches GET ${origin}/.well-known/oauth-authorization-server and
 // merges valid endpoint URLs onto safe defaults for ${origin}/oauth/*.
-// Enforces HTTPS unless loopback (localhost, 127.0.0.1, ::1) and refuses redirects.
+// Enforces HTTPS unless loopback (localhost, 127.0.0.1, ::1), pins issuer and
+// every discovered endpoint strictly to canonical origin, and refuses redirects.
 func Discover(ctx context.Context, origin string, httpClient *http.Client) (*Metadata, error) {
 	canonical, err := CanonicalOrigin(origin)
 	if err != nil {
@@ -89,21 +90,36 @@ func Discover(ctx context.Context, origin string, httpClient *http.Client) (*Met
 		return meta, nil
 	}
 
+	if iss := strings.TrimSpace(discovered.Issuer); iss != "" {
+		issuerOrigin, issErr := CanonicalOrigin(iss)
+		if issErr != nil || issuerOrigin != canonical {
+			return nil, &AuthError{
+				CodeStr:    ErrCodeOAuthError,
+				StatusCode: http.StatusBadGateway,
+				Message:    fmt.Sprintf("OAuth discovery issuer %q does not match pinned origin %q.", SanitizeTerminalText(iss), canonical),
+				Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
+			}
+		}
+		meta.Issuer = issuerOrigin
+	}
+
 	applyEndpoint := func(dst *string, candidate string) error {
 		c := strings.TrimSpace(candidate)
 		if c == "" {
 			return nil
 		}
-		if err := ValidateEndpointURL(c); err != nil {
-			return err
+		if err := ValidateEndpointForOrigin(c, canonical); err != nil {
+			return &AuthError{
+				CodeStr:    ErrCodeOAuthError,
+				StatusCode: http.StatusBadGateway,
+				Message:    SanitizeTerminalText(err.Error()),
+				Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
+			}
 		}
 		*dst = c
 		return nil
 	}
 
-	if strings.TrimSpace(discovered.Issuer) != "" {
-		meta.Issuer = strings.TrimSpace(discovered.Issuer)
-	}
 	if err := applyEndpoint(&meta.AuthorizationEndpoint, discovered.AuthorizationEndpoint); err != nil {
 		return nil, err
 	}

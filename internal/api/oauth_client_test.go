@@ -122,6 +122,10 @@ func TestOAuthHardRefusalOnX402AndAgentsPaths(t *testing.T) {
 		"/api/v1/agents/auth/verify",
 		"/api/v1/options/../agents/keys",
 		"/api/v1/options/../x402/pay",
+		"/api/v1/%78402/pay",
+		"/api/v1/%61gents/keys",
+		"/api/v1/%2578402/pay",
+		"/api/v1/%ZZ/broken",
 	}
 	for _, p := range blockedPaths {
 		_, err := client.Get(p, nil)
@@ -294,10 +298,10 @@ func TestAuthPrecedenceInternalThenAPIKeyThenOAuth(t *testing.T) {
 		t.Fatalf("apiKey precedence broken: internal=%q apiKey=%q auth=%q", gotInternal, gotAPIKey, gotAuth)
 	}
 
-	// 3. Explicit AuthTypeOAuth selects OAuth even when APIKey is set.
+	// 3. Explicit AuthTypeOAuth in config.json selects OAuth when APIKey is also from config.json.
 	c3 := NewClient(&config.Config{
 		BaseURL: server.URL,
-		APIKey:  "api-key-ignored",
+		APIKey:  "api-key-from-config",
 		Auth:    config.AuthTypeOAuth,
 	})
 	if _, err := c3.Get("/api/v1/health", nil); err != nil {
@@ -305,5 +309,52 @@ func TestAuthPrecedenceInternalThenAPIKeyThenOAuth(t *testing.T) {
 	}
 	if gotInternal != "" || gotAPIKey != "" || gotAuth != "Bearer stored-oauth-token" {
 		t.Fatalf("explicit oauth mode broken: internal=%q apiKey=%q auth=%q", gotInternal, gotAPIKey, gotAuth)
+	}
+
+	// 4. Explicit LAEVITAS_API_KEY env var wins over disk config.json "auth": "oauth" when LAEVITAS_AUTH is unset.
+	t.Setenv("LAEVITAS_API_KEY", "env-api-key-wins")
+	t.Setenv("LAEVITAS_AUTH", "")
+	c4 := NewClient(&config.Config{
+		BaseURL:       server.URL,
+		APIKey:        "env-api-key-wins",
+		APIKeyFromEnv: true,
+		Auth:          config.AuthTypeOAuth,
+		AuthFromEnv:   false,
+	})
+	if _, err := c4.Get("/api/v1/health", nil); err != nil {
+		t.Fatalf("env api-key override failed: %v", err)
+	}
+	if gotInternal != "" || gotAPIKey != "env-api-key-wins" || gotAuth != "" {
+		t.Fatalf("LAEVITAS_API_KEY env override broken: internal=%q apiKey=%q auth=%q", gotInternal, gotAPIKey, gotAuth)
+	}
+
+	// 5. Explicit LAEVITAS_AUTH=oauth env var wins over LAEVITAS_API_KEY env var.
+	t.Setenv("LAEVITAS_AUTH", "oauth")
+	c5 := NewClient(&config.Config{
+		BaseURL:       server.URL,
+		APIKey:        "env-api-key-overridden",
+		APIKeyFromEnv: true,
+		Auth:          config.AuthTypeOAuth,
+		AuthFromEnv:   true,
+	})
+	if _, err := c5.Get("/api/v1/health", nil); err != nil {
+		t.Fatalf("explicit LAEVITAS_AUTH=oauth failed: %v", err)
+	}
+	if gotInternal != "" || gotAPIKey != "" || gotAuth != "Bearer stored-oauth-token" {
+		t.Fatalf("explicit LAEVITAS_AUTH=oauth broken: internal=%q apiKey=%q auth=%q", gotInternal, gotAPIKey, gotAuth)
+	}
+
+	// 6. LAEVITAS_INTERNAL_TOKEN ignores disk OAuth and config.json "auth": "oauth" completely.
+	c6 := NewClient(&config.Config{
+		BaseURL:       server.URL,
+		InternalToken: "strict-internal-token",
+		Auth:          config.AuthTypeOAuth,
+		AuthFromEnv:   true,
+	})
+	if _, err := c6.Get("/api/v1/health", nil); err != nil {
+		t.Fatalf("internal isolation failed: %v", err)
+	}
+	if gotInternal != "strict-internal-token" || gotAPIKey != "" || gotAuth != "" {
+		t.Fatalf("internal isolation broken: internal=%q apiKey=%q auth=%q", gotInternal, gotAPIKey, gotAuth)
 	}
 }

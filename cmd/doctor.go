@@ -240,8 +240,11 @@ func buildDoctorEnv() doctorEnv {
 	}
 
 	oauthSession := "none"
-	if cfg, err := cmdutil.LoadConfig(); err == nil && oauth.HasToken(cfg.BaseURL) {
-		oauthSession = "present"
+	// Never inspect disk OAuth files when running in internal-token mode.
+	if internalTokenSource == "none" {
+		if cfg, err := cmdutil.LoadConfig(); err == nil && oauth.HasToken(cfg.BaseURL) {
+			oauthSession = "present"
+		}
 	}
 
 	walletKeySource := "none"
@@ -515,7 +518,7 @@ func checkWSGateway(cfg *config.Config, presenceStatus checkStatus) doctorCheck 
 			Detail: "skipped (internal-token mode covers REST only; WebSocket gateway requires an API key)",
 		}
 	}
-	if cfg != nil && cfg.APIKey == "" && oauth.HasToken(cfg.BaseURL) {
+	if cfg != nil && cfg.InternalToken == "" && cfg.APIKey == "" && oauth.HasToken(cfg.BaseURL) {
 		return doctorCheck{
 			Name:   "ws_gateway",
 			Status: statusSkip,

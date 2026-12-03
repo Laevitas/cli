@@ -76,9 +76,12 @@ and are never written to config.json or printed to terminal output.`,
 		printer := cmdutil.MustPrinter()
 		jsonOut := printer.Format == output.FormatJSON
 
+		loginCtx, stopSignals := loginSignalContext(cmd.Context())
+		defer stopSignals()
+
 		var tok *oauth.Token
 		if loginDevice {
-			tok, err = oauth.LoginDevice(cmd.Context(), oauth.DeviceLoginOptions{
+			tok, err = oauth.LoginDevice(loginCtx, oauth.DeviceLoginOptions{
 				Origin: cfg.BaseURL,
 				OnPrompt: func(prompt oauth.DeviceCodePrompt) {
 					if jsonOut {
@@ -102,7 +105,7 @@ and are never written to config.json or printed to terminal output.`,
 				},
 			})
 		} else {
-			tok, err = oauth.LoginBrowser(cmd.Context(), oauth.BrowserLoginOptions{
+			tok, err = oauth.LoginBrowser(loginCtx, oauth.BrowserLoginOptions{
 				Origin:    cfg.BaseURL,
 				NoBrowser: loginNoBrowser,
 				OnAuthorizeURL: func(authURL string) {

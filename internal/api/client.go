@@ -76,12 +76,41 @@ func (c *Client) HasWallet() bool {
 //   - "oauth": only use OAuth Bearer session, ignore API key and wallet
 //   - "credits" / "x402": only use wallet / prepaid credits, ignore API key and OAuth
 func NewClient(cfg *config.Config) *Client {
+	c := &Client{
+		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
+		httpClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+
+	if browser.Enabled {
+		c.creditOnly = true
+		c.creditToken = cfg.BrowserCreditToken
+		return c
+	}
+
+	if cfg.InternalToken != "" {
+		// In-cluster internal-token mode: never inspect or send customer API keys, OAuth files, or x402.
+		c.internalToken = cfg.InternalToken
+		return c
+	}
+
 	authType := cfg.Auth
 	if authType == "" {
 		authType = config.AuthTypeAuto
 	}
 
 	apiKey := cfg.APIKey
+	apiKeyFromEnv := cfg.APIKeyFromEnv || (apiKey != "" && os.Getenv("LAEVITAS_API_KEY") != "")
+	authFromEnv := cfg.AuthFromEnv || os.Getenv("LAEVITAS_AUTH") != ""
+
+	// Explicit LAEVITAS_API_KEY env var takes precedence over disk config.json "auth": "oauth"
+	// unless LAEVITAS_AUTH env var explicitly requested oauth.
+	if authType == config.AuthTypeOAuth && apiKeyFromEnv && !authFromEnv {
+		authType = config.AuthTypeAPIKey
+	}
+
 	useWallet := cfg.WalletKey != ""
 	useOAuth := false
 
@@ -98,38 +127,15 @@ func NewClient(cfg *config.Config) *Client {
 		apiKey = "" // don't send API key — use wallet only
 		useOAuth = false
 	default: // auto
-		if apiKey == "" && !browser.Enabled && cfg.InternalToken == "" && oauth.HasToken(cfg.BaseURL) {
+		if apiKey == "" && oauth.HasToken(cfg.BaseURL) {
 			useOAuth = true
 			useWallet = false
 		}
 	}
 
-	c := &Client{
-		creditOnly: authType == config.AuthTypeCredits,
-		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
-		apiKey:     apiKey,
-		useOAuth:   useOAuth,
-		httpClient: &http.Client{
-			Timeout:       30 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}
-	if browser.Enabled {
-		c.creditOnly = true
-		c.apiKey = ""
-		c.internalToken = ""
-		c.useOAuth = false
-		c.creditToken = cfg.BrowserCreditToken
-		useWallet = false
-	} else if cfg.InternalToken != "" {
-		// In-cluster internal-token mode: never send customer API keys, OAuth, or x402.
-		c.internalToken = cfg.InternalToken
-		c.apiKey = ""
-		c.useOAuth = false
-		c.creditToken = ""
-		c.creditOnly = false
-		useWallet = false
-	}
+	c.creditOnly = authType == config.AuthTypeCredits
+	c.apiKey = apiKey
+	c.useOAuth = useOAuth
 
 	// Initialize x402 payment client if wallet key is configured and not disabled
 	if useWallet {
@@ -559,6 +565,8 @@ func isAllowedInternalHost(rawURL string) bool {
 
 // isOAuthBlockedPath returns true for payment, wallet, or agent key-management
 // routes (/x402/* or /agents/*) where OAuth Bearer tokens must never be sent.
+// Percent-decodes and cleans the path fail-closed so encoded bypasses like
+// /api/v1/%78402/... or /api/v1/%61gents/... are blocked client-side.
 func isOAuthBlockedPath(rawPath string) bool {
 	p := strings.TrimSpace(rawPath)
 	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
@@ -572,10 +580,31 @@ func isOAuthBlockedPath(rawPath string) bool {
 		}
 		return false
 	}
-	if checkSegments(p) {
+	checkPath := func(s string) bool {
+		if checkSegments(s) {
+			return true
+		}
+		return checkSegments(stdpath.Clean("/" + s))
+	}
+	if checkPath(p) {
 		return true
 	}
-	return checkSegments(stdpath.Clean("/" + p))
+	decoded, err := url.PathUnescape(p)
+	if err != nil {
+		// Fail closed on malformed percent-encoding.
+		return true
+	}
+	if checkPath(decoded) {
+		return true
+	}
+	decoded2, err := url.PathUnescape(decoded)
+	if err != nil {
+		return true
+	}
+	if decoded2 != decoded && checkPath(decoded2) {
+		return true
+	}
+	return false
 }
 
 func redactAuthorizationHeader(dumpStr, oauthToken string) string {

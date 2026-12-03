@@ -12,16 +12,19 @@ import (
 )
 
 type logoutResult struct {
-	LoggedOut bool   `json:"logged_out"`
-	Origin    string `json:"origin"`
+	LoggedOut     bool   `json:"logged_out"`
+	Origin        string `json:"origin"`
+	RemoteRevoked bool   `json:"remote_revoked"`
+	Warning       string `json:"warning,omitempty"`
 }
 
 var logoutCmd = &cobra.Command{
 	Use:   "logout",
 	Short: "Revoke your OAuth session and remove stored local tokens",
 	Long: `Revoke the stored OAuth access and refresh tokens for the active API
-origin via POST /oauth/revoke (best-effort) and remove the local 0600 OAuth
-token file from ~/.config/laevitas/.`,
+origin via POST /oauth/revoke and remove the local 0600 OAuth token file from
+~/.config/laevitas/. If remote revocation fails, the local file is still deleted
+and a warning is reported.`,
 	Example: `  laevitas logout
   laevitas logout -o json`,
 	Args: cobra.NoArgs,
@@ -49,22 +52,31 @@ token file from ~/.config/laevitas/.`,
 			}
 		}
 
-		if err := oauth.RevokeAndClear(cmd.Context(), canonical, nil); err != nil {
+		revRes, err := oauth.RevokeAndClear(cmd.Context(), canonical, nil)
+		if err != nil {
 			return oauthToCLIError(err)
 		}
 
 		cmdutil.SharedClient = nil
 
 		res := logoutResult{
-			LoggedOut: true,
-			Origin:    canonical,
+			LoggedOut:     true,
+			Origin:        canonical,
+			RemoteRevoked: revRes == nil || revRes.RemoteRevoked,
 		}
+		if revRes != nil {
+			res.Warning = revRes.Warning
+		}
+
 		printer := cmdutil.MustPrinter()
 		if printer.Format == output.FormatJSON {
 			return writeAuthJSON(cmd.OutOrStdout(), "laevitas logout", res)
 		}
 
 		output.Successf("Signed out and cleared local OAuth session for %s", canonical)
+		if !res.RemoteRevoked && res.Warning != "" {
+			output.Warnf("%s", res.Warning)
+		}
 		return nil
 	},
 }

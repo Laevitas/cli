@@ -22,7 +22,7 @@ laevitas logout [-o json]            # Revoke tokens via /oauth/revoke and delet
 - Requests `read`, `ask`, and `offline_access` scopes so one login authenticates both market-data REST commands and `laevitas ask`.
 - Access tokens auto-refresh transparently via `POST /oauth/token` (proactively within 60s of expiry and once on HTTP 401).
 - **Fail closed:** OAuth Bearer tokens are never sent to `/x402/*` or `/agents/*` routes (rejected locally with HTTP 403), never fall back to x402 payments on 401/403, are never stored in `config.json`, and are always redacted (`[redacted]`) in `--verbose` logs.
-- `laevitas ask` uses the stored OAuth session for the active API origin first before falling back to `LAEVITAS_ACCESS_TOKEN` or legacy `~/.config/laevitas/session.json`. It never uses `LAEVITAS_API_KEY` or `LAEVITAS_INTERNAL_TOKEN`.
+- `laevitas ask` checks explicit `LAEVITAS_ACCESS_TOKEN` first, then uses the stored OAuth session for the environment-matched API origin, then legacy `~/.config/laevitas/session.json`. It fails closed if `LAEVITAS_INTERNAL_TOKEN` is set and never uses `LAEVITAS_API_KEY`.
 
 ## API key
 

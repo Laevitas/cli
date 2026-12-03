@@ -63,7 +63,10 @@ After adding the skill, the assistant can run `laevitas` commands, discover inst
 ## Quick Start
 
 ```bash
-# 1. Configure authentication
+# 1. Authenticate (OAuth login or API key)
+laevitas login                             # browser PKCE login (or: laevitas login --device)
+laevitas whoami                            # verify active auth method, plan, and scopes
+# Or configure an API key / wallet:
 laevitas config init
 
 # 2. Explore available instruments
@@ -99,6 +102,10 @@ laevitas ws perpetuals book "*:BTCUSDT"
 | `analytics` | Computed cross-asset analytics — realized volatility |
 | `ws` | Live WebSocket streams — trades, OHLC ticker, OHLC vt, liquidations, **L2 book**, with `*` wildcards |
 | `dash` | Multi-pane TUI dashboards — **`dash book`** multi-venue order book, **`dash flow`** perps/futures/spot screener + chart/book/tape/liquidations or large-prints drill-down |
+| `login` | Sign in via OAuth 2.0 (browser PKCE or `--device` code) for REST data and `laevitas ask` |
+| `logout` | Revoke stored OAuth tokens and remove local credentials |
+| `whoami` | Show active auth method, account email/user ID, plan, scopes, history limit, and expiry |
+| `ask` | Ask your Laevitas AI analyst a natural-language market question |
 | `wallet` | x402 wallet — show, init, set-key, address, credits |
 | `config` | Configuration — init, show, set |
 | `watch` | Re-run REST commands at an interval with live-updating table output |
@@ -528,7 +535,19 @@ Use .data for REST result rows. WebSocket events are one JSON object per line.
 
 ## Authentication
 
-Two paths, configurable via the same `wallet` and `config` commands.
+Three user-facing REST auth paths (plus in-cluster `LAEVITAS_INTERNAL_TOKEN`), configurable via `login`, `config`, and `wallet`.
+
+### OAuth Login (Recommended — Unified REST + `ask`)
+
+```sh
+laevitas login                             # browser PKCE S256 login (loopback 127.0.0.1)
+laevitas login --no-browser                # print authorize URL without opening a browser
+laevitas login --device                    # headless / SSH / CI device-code flow
+laevitas whoami [-o json]                  # inspect active auth, plan, scopes, history limit
+laevitas logout [-o json]                  # revoke tokens via /oauth/revoke & remove local file
+```
+
+Tokens are stored per API origin with `0600` permissions in `~/.config/laevitas/oauth-<hash>.json` (never in `config.json`), auto-refresh transparently, and authenticate both market-data REST commands and `laevitas ask`. OAuth tokens are never sent to `/x402/*` or `/agents/*` endpoints and never fall back to x402 payments.
 
 ### API Key
 
@@ -555,13 +574,15 @@ LAEVITAS_WALLET_KEY=0x<hex> laevitas …     # env override for REST wallet agen
 LAEVITAS_AUTH=x402 laevitas …              # force wallet path even if API key is configured
 ```
 
-WebSocket streaming currently requires API-key authentication. x402 is REST-only until the streaming gateway supports wallet auth.
+WebSocket streaming currently requires API-key authentication. x402 and OAuth are REST-only until the streaming gateway supports them.
 
-When both are set, the `auth` config field decides:
+When multiple credentials are configured, the `auth` config field decides:
 
-- `auto` (default) — API key first, wallet as fallback on 401/402.
-- `api-key` — always use API key, ignore wallet.
-- `x402` — always use wallet, ignore API key.
+- `auto` (default) — `LAEVITAS_INTERNAL_TOKEN` > API key > OAuth session > x402 wallet.
+- `api-key` — always use API key, ignore OAuth and wallet.
+- `oauth` — always use OAuth Bearer session (overridden if `LAEVITAS_API_KEY` env var is explicitly set without `LAEVITAS_AUTH`).
+- `credits` — spend prepaid credits only without automatic on-chain payment signing.
+- `x402` — always use wallet, ignore API key and OAuth.
 
 Set via `laevitas config set auth <mode>` or `LAEVITAS_AUTH`.
 
@@ -580,7 +601,7 @@ Config is stored at `~/.config/laevitas/config.json`:
 }
 ```
 
-The cached x402 credit token (when present) lives separately at `~/.config/laevitas/x402-token`.
+OAuth tokens (when present) live separately per API origin at `~/.config/laevitas/oauth-<hash>.json` (`0600`), and cached x402 credit tokens live separately at `~/.config/laevitas/x402-token`.
 
 Environment variables override config file values:
 
@@ -588,7 +609,7 @@ Environment variables override config file values:
 |----------|-------------|
 | `LAEVITAS_API_KEY` | API key |
 | `LAEVITAS_WALLET_KEY` | Hex-encoded EVM private key for x402 |
-| `LAEVITAS_AUTH` | `auto` / `api-key` / `x402` |
+| `LAEVITAS_AUTH` | `auto` / `api-key` / `oauth` / `credits` / `x402` |
 | `LAEVITAS_BASE_URL` | API base URL |
 | `LAEVITAS_EXCHANGE` | Default exchange |
 | `LAEVITAS_OUTPUT` | Default output format |

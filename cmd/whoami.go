@@ -19,18 +19,21 @@ import (
 )
 
 type whoamiResult struct {
-	Authenticated bool     `json:"authenticated"`
-	AuthMethod    string   `json:"auth_method"`
-	Source        string   `json:"source,omitempty"`
-	Origin        string   `json:"origin"`
-	Email         string   `json:"email,omitempty"`
-	UserID        string   `json:"user_id,omitempty"`
-	Plan          string   `json:"plan,omitempty"`
-	Scopes        []string `json:"scopes,omitempty"`
-	HistoryLimit  string   `json:"history_limit,omitempty"`
-	HistoryDays   int      `json:"history_days,omitempty"`
-	ExpiresAt     string   `json:"expires_at,omitempty"`
-	WalletAddress string   `json:"wallet_address,omitempty"`
+	Authenticated bool               `json:"authenticated"`
+	AuthMethod    string             `json:"auth_method"`
+	Source        string             `json:"source,omitempty"`
+	Origin        string             `json:"origin"`
+	Email         string             `json:"email,omitempty"`
+	UserID        string             `json:"user_id,omitempty"`
+	Plan          string             `json:"plan,omitempty"`
+	Scopes        []string           `json:"scopes,omitempty"`
+	HistoryMonths *oauth.NullableInt `json:"history_months,omitempty"`
+	HistoryLimit  string             `json:"history_limit,omitempty"`
+	HasAPIAccess  *bool              `json:"has_api_access,omitempty"`
+	ExpiresAt     string             `json:"expires_at,omitempty"`
+	WalletAddress string             `json:"wallet_address,omitempty"`
+	Verified      *bool              `json:"verified,omitempty"`
+	Warning       string             `json:"warning,omitempty"`
 }
 
 var whoamiCmd = &cobra.Command{
@@ -58,113 +61,9 @@ GET /oauth/userinfo. Secrets and tokens are never printed.`,
 			return err
 		}
 
-		authPref := cfg.Auth
-		if authPref == "" {
-			authPref = internalConfig.AuthTypeAuto
-		}
-
-		res := whoamiResult{
-			Authenticated: true,
-			Origin:        strings.TrimRight(cfg.BaseURL, "/"),
-		}
-
-		switch {
-		case cfg.InternalToken != "":
-			res.AuthMethod = "internal"
-			res.Source = "env"
-
-		case cfg.APIKey != "" && authPref != internalConfig.AuthTypeOAuth && authPref != internalConfig.AuthTypeX402 && authPref != internalConfig.AuthTypeCredits:
-			res.AuthMethod = "api-key"
-			if os.Getenv("LAEVITAS_API_KEY") != "" {
-				res.Source = "env"
-			} else {
-				res.Source = "config"
-			}
-
-		case authPref == internalConfig.AuthTypeOAuth || (authPref == internalConfig.AuthTypeAuto && oauth.HasToken(cfg.BaseURL)):
-			tok, err := oauth.RefreshAccessToken(cmd.Context(), cfg.BaseURL, nil, false)
-			if err != nil {
-				if errors.Is(err, oauth.ErrNotLoggedIn) {
-					return &cmdutil.CLIError{
-						CodeStr:    cmdutil.ErrCodeAuthMissing,
-						StatusCode: http.StatusUnauthorized,
-						Message:    "No OAuth session found for " + res.Origin + ".",
-						Suggestion: "Run `laevitas login` (or `laevitas login --device` on headless machines).",
-					}
-				}
-				return oauthToCLIError(err)
-			}
-
-			info, infoErr := oauth.WhoAmI(cmd.Context(), cfg.BaseURL, tok.AccessToken, nil)
-			if infoErr != nil {
-				var authErr *oauth.AuthError
-				if errors.As(infoErr, &authErr) && authErr.StatusCode == http.StatusUnauthorized {
-					if refreshed, refErr := oauth.RefreshAccessToken(cmd.Context(), cfg.BaseURL, nil, true); refErr == nil && refreshed != nil {
-						tok = refreshed
-						info, infoErr = oauth.WhoAmI(cmd.Context(), cfg.BaseURL, tok.AccessToken, nil)
-					}
-				}
-			}
-			if infoErr != nil {
-				var authErr *oauth.AuthError
-				if errors.As(infoErr, &authErr) && (authErr.StatusCode == http.StatusUnauthorized || authErr.StatusCode == http.StatusForbidden) {
-					return oauthToCLIError(infoErr)
-				}
-			}
-
-			res.AuthMethod = "oauth"
-			res.Origin = tok.Origin
-			res.Email = tok.Email
-			res.UserID = tok.UserID
-			res.Plan = tok.Plan
-			res.Scopes = oauth.SplitScopes(tok.Scope)
-			if !tok.ExpiresAt.IsZero() {
-				res.ExpiresAt = tok.ExpiresAt.UTC().Format(time.RFC3339)
-			}
-
-			if info != nil {
-				if strings.TrimSpace(info.Email) != "" {
-					res.Email = strings.TrimSpace(info.Email)
-				}
-				if uid := info.EffectiveUserID(); uid != "" {
-					res.UserID = uid
-				}
-				if plan := info.EffectivePlan(); plan != "" {
-					res.Plan = plan
-				}
-				if scopes := info.EffectiveScopes(); len(scopes) > 0 {
-					res.Scopes = scopes
-				}
-				res.HistoryLimit = strings.TrimSpace(info.HistoryLimit)
-				res.HistoryDays = info.HistoryDays
-
-				// Refresh cached account metadata locally if anything changed.
-				if res.Email != tok.Email || res.UserID != tok.UserID || res.Plan != tok.Plan {
-					tok.Email = res.Email
-					tok.UserID = res.UserID
-					tok.Plan = res.Plan
-					_ = oauth.SaveToken(tok)
-				}
-			}
-
-		case cfg.WalletKey != "":
-			res.AuthMethod = "wallet"
-			if os.Getenv("LAEVITAS_WALLET_KEY") != "" {
-				res.Source = "env"
-			} else {
-				res.Source = "config"
-			}
-			if pc, pcErr := x402.NewPaymentClient(cfg.WalletKey); pcErr == nil {
-				res.WalletAddress = pc.Address()
-			}
-
-		default:
-			return &cmdutil.CLIError{
-				CodeStr:    cmdutil.ErrCodeAuthMissing,
-				StatusCode: http.StatusUnauthorized,
-				Message:    "Not authenticated.",
-				Suggestion: "Run `laevitas login` (or `laevitas login --device` on headless machines).",
-			}
+		res, err := resolveWhoAmI(cmd, cfg)
+		if err != nil {
+			return err
 		}
 
 		printer := cmdutil.MustPrinter()
@@ -192,8 +91,13 @@ GET /oauth/userinfo. Secrets and tokens are never printed.`,
 		}
 		if res.HistoryLimit != "" {
 			fmt.Fprintf(out, "History limit:  %s\n", res.HistoryLimit)
-		} else if res.HistoryDays > 0 {
-			fmt.Fprintf(out, "History limit:  %d days\n", res.HistoryDays)
+		}
+		if res.HasAPIAccess != nil {
+			if *res.HasAPIAccess {
+				fmt.Fprintf(out, "API access:     yes\n")
+			} else {
+				fmt.Fprintf(out, "API access:     no\n")
+			}
 		}
 		if res.ExpiresAt != "" {
 			fmt.Fprintf(out, "Token expires:  %s\n", res.ExpiresAt)
@@ -201,6 +105,146 @@ GET /oauth/userinfo. Secrets and tokens are never printed.`,
 		if res.WalletAddress != "" {
 			fmt.Fprintf(out, "Wallet:         %s\n", res.WalletAddress)
 		}
+		if res.Warning != "" {
+			output.Warnf("%s", res.Warning)
+		}
 		return nil
 	},
+}
+
+func resolveWhoAmI(cmd *cobra.Command, cfg *internalConfig.Config) (*whoamiResult, error) {
+	authPref := cfg.Auth
+	if authPref == "" {
+		authPref = internalConfig.AuthTypeAuto
+	}
+
+	res := &whoamiResult{
+		Authenticated: true,
+		Origin:        strings.TrimRight(cfg.BaseURL, "/"),
+	}
+
+	// 1. In-cluster internal token — strictly isolated, never inspects disk OAuth files.
+	if cfg.InternalToken != "" {
+		res.AuthMethod = "internal"
+		res.Source = "env"
+		return res, nil
+	}
+
+	apiKeyFromEnv := cfg.APIKeyFromEnv || (cfg.APIKey != "" && os.Getenv("LAEVITAS_API_KEY") != "")
+	authFromEnv := cfg.AuthFromEnv || os.Getenv("LAEVITAS_AUTH") != ""
+	if authPref == internalConfig.AuthTypeOAuth && apiKeyFromEnv && !authFromEnv {
+		authPref = internalConfig.AuthTypeAPIKey
+	}
+
+	switch {
+	case cfg.APIKey != "" && authPref != internalConfig.AuthTypeOAuth && authPref != internalConfig.AuthTypeX402 && authPref != internalConfig.AuthTypeCredits:
+		res.AuthMethod = "api-key"
+		if apiKeyFromEnv {
+			res.Source = "env"
+		} else {
+			res.Source = "config"
+		}
+
+	case authPref == internalConfig.AuthTypeOAuth || (authPref == internalConfig.AuthTypeAuto && oauth.HasToken(cfg.BaseURL)):
+		tok, err := oauth.RefreshAccessToken(cmd.Context(), cfg.BaseURL, nil, false)
+		if err != nil {
+			if errors.Is(err, oauth.ErrNotLoggedIn) {
+				return nil, &cmdutil.CLIError{
+					CodeStr:    cmdutil.ErrCodeAuthMissing,
+					StatusCode: http.StatusUnauthorized,
+					Message:    "No OAuth session found for " + res.Origin + ".",
+					Suggestion: "Run `laevitas login` (or `laevitas login --device` on headless machines).",
+				}
+			}
+			return nil, oauthToCLIError(err)
+		}
+
+		info, infoErr := oauth.WhoAmI(cmd.Context(), cfg.BaseURL, tok.AccessToken, nil)
+		if infoErr != nil {
+			var authErr *oauth.AuthError
+			if errors.As(infoErr, &authErr) && authErr.StatusCode == http.StatusUnauthorized {
+				if refreshed, refErr := oauth.RefreshAccessToken(cmd.Context(), cfg.BaseURL, nil, true); refErr == nil && refreshed != nil {
+					tok = refreshed
+					info, infoErr = oauth.WhoAmI(cmd.Context(), cfg.BaseURL, tok.AccessToken, nil)
+				}
+			}
+		}
+		if infoErr != nil {
+			var authErr *oauth.AuthError
+			if errors.As(infoErr, &authErr) && (authErr.StatusCode == http.StatusUnauthorized || authErr.StatusCode == http.StatusForbidden) {
+				return nil, oauthToCLIError(infoErr)
+			}
+		}
+
+		res.AuthMethod = "oauth"
+		res.Origin = tok.Origin
+		res.Email = tok.Email
+		res.UserID = tok.UserID
+		res.Plan = tok.Plan
+		res.Scopes = oauth.SplitScopes(tok.Scope)
+		if !tok.ExpiresAt.IsZero() {
+			res.ExpiresAt = tok.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+
+		if infoErr != nil {
+			verified := false
+			res.Verified = &verified
+			res.Warning = fmt.Sprintf("could not verify live account metadata from /oauth/userinfo (%s); displaying cached local metadata", oauth.SanitizeTerminalText(infoErr.Error()))
+		} else if info != nil {
+			verified := true
+			res.Verified = &verified
+			if strings.TrimSpace(info.Email) != "" {
+				res.Email = strings.TrimSpace(info.Email)
+			}
+			if uid := info.EffectiveUserID(); uid != "" {
+				res.UserID = uid
+			}
+			if plan := info.EffectivePlan(); plan != "" {
+				res.Plan = plan
+			}
+			if scopes := info.EffectiveScopes(); len(scopes) > 0 {
+				res.Scopes = scopes
+			}
+			if info.HistoryMonths.Set {
+				hm := info.HistoryMonths
+				res.HistoryMonths = &hm
+			}
+			if hl := info.FormatHistoryLimit(); hl != "" {
+				res.HistoryLimit = hl
+			}
+			res.HasAPIAccess = info.HasAPIAccess
+			if res.ExpiresAt == "" && strings.TrimSpace(info.ExpiresAt) != "" {
+				res.ExpiresAt = strings.TrimSpace(info.ExpiresAt)
+			}
+
+			// Refresh cached account metadata locally if anything changed.
+			if res.Email != tok.Email || res.UserID != tok.UserID || res.Plan != tok.Plan {
+				tok.Email = res.Email
+				tok.UserID = res.UserID
+				tok.Plan = res.Plan
+				_ = oauth.SaveToken(tok)
+			}
+		}
+
+	case cfg.WalletKey != "":
+		res.AuthMethod = "wallet"
+		if os.Getenv("LAEVITAS_WALLET_KEY") != "" {
+			res.Source = "env"
+		} else {
+			res.Source = "config"
+		}
+		if pc, pcErr := x402.NewPaymentClient(cfg.WalletKey); pcErr == nil {
+			res.WalletAddress = pc.Address()
+		}
+
+	default:
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAuthMissing,
+			StatusCode: http.StatusUnauthorized,
+			Message:    "Not authenticated.",
+			Suggestion: "Run `laevitas login` (or `laevitas login --device` on headless machines).",
+		}
+	}
+
+	return res, nil
 }

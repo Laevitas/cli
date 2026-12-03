@@ -93,6 +93,42 @@ func TestLoopbackRedirectAndOriginValidation(t *testing.T) {
 		}
 	}
 
+	normCases := []struct {
+		in   string
+		want string
+	}{
+		{"https://APIV2.Laevitas.CH.:443/", "https://apiv2.laevitas.ch"},
+		{"https://apiv2.laevitas.ch:443", "https://apiv2.laevitas.ch"},
+		{"https://apiv2.laevitas.ch:8443/", "https://apiv2.laevitas.ch:8443"},
+		{"http://LOCALHOST.:80/", "http://localhost"},
+		{"http://127.0.0.1:80", "http://127.0.0.1"},
+		{"http://[::1]:80/", "http://[::1]"},
+		{"http://[::1]:8080/", "http://[::1]:8080"},
+	}
+	for _, tc := range normCases {
+		got, err := CanonicalOrigin(tc.in)
+		if err != nil {
+			t.Fatalf("CanonicalOrigin(%q) failed: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("CanonicalOrigin(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Origin pinning: cross-origin and https->http loopback downgrade must be rejected.
+	if err := ValidateEndpointForOrigin("https://apiv2.laevitas.ch:443/oauth/token", "https://apiv2.laevitas.ch"); err != nil {
+		t.Fatalf("same-origin default port should pass: %v", err)
+	}
+	for _, bad := range []string{
+		"https://evil.example/oauth/token",
+		"http://127.0.0.1:8080/oauth/token",
+		"http://localhost/oauth/token",
+	} {
+		if err := ValidateEndpointForOrigin(bad, "https://apiv2.laevitas.ch"); err == nil {
+			t.Fatalf("expected ValidateEndpointForOrigin(%q, prod) to fail", bad)
+		}
+	}
+
 	for _, badOrigin := range []string{
 		"http://apiv2.laevitas.ch",
 		"http://evil.example",
@@ -119,12 +155,40 @@ func TestDiscoverRefusesRedirectsAndMergesEndpoints(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, err := Discover(context.Background(), srv.URL, nil)
+		_, err := Discover(context.Background(), srv.URL, &http.Client{
+			// Even a caller-supplied permissive CheckRedirect must be overridden.
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return nil },
+		})
 		if err == nil {
 			t.Fatal("expected Discover to refuse redirect")
 		}
 		if targetHits != 0 {
 			t.Fatalf("redirect target was contacted %d times", targetHits)
+		}
+	})
+
+	t.Run("rejects cross-origin issuer and cross-origin endpoints", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload map[string]string
+		}{
+			{"cross-origin issuer", map[string]string{"issuer": "https://evil.example"}},
+			{"cross-origin token_endpoint", map[string]string{"token_endpoint": "https://evil.example/oauth/token"}},
+			{"cross-origin authorization_endpoint", map[string]string{"authorization_endpoint": "https://evil.example/oauth/authorize"}},
+			{"cross-origin userinfo_endpoint", map[string]string{"userinfo_endpoint": "https://evil.example/oauth/userinfo"}},
+			{"cross-origin device_authorization_endpoint", map[string]string{"device_authorization_endpoint": "https://evil.example/oauth/device/code"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(tc.payload)
+				}))
+				defer srv.Close()
+
+				if _, err := Discover(context.Background(), srv.URL, nil); err == nil {
+					t.Fatalf("expected Discover to reject %s", tc.name)
+				}
+			})
 		}
 	})
 
@@ -307,6 +371,11 @@ func TestLoginBrowserPKCEAndStateValidation(t *testing.T) {
 				go func() {
 					resp, reqErr := http.Get(callbackURL)
 					if reqErr == nil {
+						if resp.Header.Get("Cache-Control") != "no-store" ||
+							resp.Header.Get("Referrer-Policy") != "no-referrer" ||
+							resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+							t.Errorf("missing callback security headers: %v", resp.Header)
+						}
 						_ = resp.Body.Close()
 					}
 				}()
@@ -500,6 +569,49 @@ func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("rejects cross-origin verification_uri and verification_uri_complete", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			uri      string
+			complete string
+		}{
+			{"cross-origin verification_uri", "https://evil.example/device", ""},
+			{"cross-origin verification_uri_complete", "", "https://evil.example/device?code=123"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+				var srv *httptest.Server
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/oauth/device/code" {
+						uri := tc.uri
+						if uri == "" {
+							uri = srv.URL + "/device"
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"device_code":               "dev-x",
+							"user_code":                 "ABCD-1234",
+							"verification_uri":          uri,
+							"verification_uri_complete": tc.complete,
+							"expires_in":                60,
+							"interval":                  1,
+						})
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}))
+				defer srv.Close()
+
+				if _, err := LoginDevice(context.Background(), DeviceLoginOptions{
+					Origin: srv.URL,
+					Sleep:  func(_ context.Context, _ time.Duration) error { return nil },
+				}); err == nil {
+					t.Fatalf("expected LoginDevice to reject %s", tc.name)
+				}
+			})
+		}
+	})
 }
 
 func TestAutoRefreshRotationRevokeAndWhoAmI(t *testing.T) {
@@ -573,8 +685,12 @@ func TestAutoRefreshRotationRevokeAndWhoAmI(t *testing.T) {
 	}
 
 	// RevokeAndClear must revoke both refresh_token and access_token and delete file.
-	if err := RevokeAndClear(context.Background(), srv.URL, nil); err != nil {
+	revRes, err := RevokeAndClear(context.Background(), srv.URL, nil)
+	if err != nil {
 		t.Fatalf("RevokeAndClear failed: %v", err)
+	}
+	if revRes == nil || !revRes.RemoteRevoked || revRes.Warning != "" {
+		t.Fatalf("expected clean remote revocation, got %+v", revRes)
 	}
 	if HasToken(srv.URL) {
 		t.Fatal("expected local OAuth token file to be deleted after RevokeAndClear")
@@ -583,7 +699,7 @@ func TestAutoRefreshRotationRevokeAndWhoAmI(t *testing.T) {
 		t.Fatalf("unexpected revoke calls: %v", revoked)
 	}
 
-	// Expired refresh token must return AUTH_EXPIRED.
+	// Expired refresh token (invalid_grant) must return AUTH_EXPIRED AND clear local token file.
 	if err := SaveToken(&Token{
 		Origin:       srv.URL,
 		ClientID:     DefaultClientID,
@@ -597,5 +713,148 @@ func TestAutoRefreshRotationRevokeAndWhoAmI(t *testing.T) {
 	var authErr *AuthError
 	if !errors.As(err, &authErr) || authErr.Code() != ErrCodeAuthExpired {
 		t.Fatalf("expected AUTH_EXPIRED, got %v", err)
+	}
+	if HasToken(srv.URL) {
+		t.Fatal("invalid_grant must immediately clear the dead local token file")
+	}
+}
+
+func TestRevokeAndClearSurfacesWarningOnRemoteFailure(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/revoke" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	if err := SaveToken(&Token{
+		Origin:       srv.URL,
+		ClientID:     DefaultClientID,
+		AccessToken:  "acc-fail-revoke",
+		RefreshToken: "ref-fail-revoke",
+		ExpiresAt:    time.Now().UTC().Add(1 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := RevokeAndClear(context.Background(), srv.URL, nil)
+	if err != nil {
+		t.Fatalf("RevokeAndClear returned error: %v", err)
+	}
+	if HasToken(srv.URL) {
+		t.Fatal("local token file must still be deleted when remote revoke fails")
+	}
+	if res == nil || res.RemoteRevoked || res.Warning == "" {
+		t.Fatalf("expected RemoteRevoked=false with warning, got %+v", res)
+	}
+}
+
+func TestConcurrentRefreshSerializesPerOrigin(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+	var (
+		mu           sync.Mutex
+		refreshCalls int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			time.Sleep(30 * time.Millisecond)
+			mu.Lock()
+			refreshCalls++
+			call := refreshCalls
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if call == 1 {
+				_, _ = w.Write([]byte(`{"access_token":"concurrent-fresh","refresh_token":"concurrent-ref-2","expires_in":3600}`))
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	if err := SaveToken(&Token{
+		Origin:       srv.URL,
+		ClientID:     DefaultClientID,
+		AccessToken:  "expiring-soon",
+		RefreshToken: "single-use-refresh",
+		ExpiresAt:    time.Now().UTC().Add(10 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	tokens := make(chan string, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tok, err := ValidAccessToken(context.Background(), srv.URL, nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			tokens <- tok
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(tokens)
+
+	for err := range errs {
+		t.Fatalf("concurrent ValidAccessToken failed: %v", err)
+	}
+	for tok := range tokens {
+		if tok != "concurrent-fresh" {
+			t.Fatalf("unexpected token %q", tok)
+		}
+	}
+	mu.Lock()
+	gotCalls := refreshCalls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("expected exactly 1 refresh call across concurrent callers, got %d", gotCalls)
+	}
+}
+
+func TestUserInfoHistoryMonthsAndSanitizeTerminalText(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantText string
+		wantSet  bool
+		wantVal  bool
+	}{
+		{"explicit null = unlimited", `{"history_months":null,"has_api_access":true}`, "unlimited", true, false},
+		{"zero = none (inactive)", `{"history_months":0,"has_api_access":false}`, "none (inactive)", true, true},
+		{"positive = N months", `{"history_months":12,"has_api_access":true}`, "12 months", true, true},
+		{"omitted falls back to history_limit", `{"history_limit":"3y"}`, "3y", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var info UserInfo
+			if err := json.Unmarshal([]byte(tc.raw), &info); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if info.HistoryMonths.Set != tc.wantSet || info.HistoryMonths.Valid != tc.wantVal {
+				t.Fatalf("HistoryMonths = %+v, want Set=%v Valid=%v", info.HistoryMonths, tc.wantSet, tc.wantVal)
+			}
+			if got := info.FormatHistoryLimit(); got != tc.wantText {
+				t.Fatalf("FormatHistoryLimit() = %q, want %q", got, tc.wantText)
+			}
+		})
+	}
+
+	sanitized := SanitizeTerminalText("\x1b[31merror\x1b[0m\x1b]0;title\x07\x00\nbad")
+	if strings.Contains(sanitized, "\x1b") || strings.Contains(sanitized, "\x00") || sanitized != "error bad" {
+		t.Fatalf("SanitizeTerminalText returned %q", sanitized)
 	}
 }

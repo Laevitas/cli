@@ -27,6 +27,12 @@ const callbackErrorHTML = `<!doctype html>
 <style>body{font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:12vh auto;padding:0 20px;color:#111}h1{font-size:1.3rem;color:#b00020}p{color:#444;line-height:1.5}</style>
 </head><body><h1>Authorization could not be completed</h1><p>Please return to your terminal for details.</p></body></html>`
 
+func setCallbackSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+}
+
 // LoginBrowser executes the RFC 8252 / RFC 7636 Authorization Code + PKCE S256
 // flow using an ephemeral 127.0.0.1 loopback listener, exchanges the code for
 // tokens, fetches /oauth/userinfo, and saves the 0600 per-origin token file.
@@ -52,7 +58,7 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateEndpointURL(meta.AuthorizationEndpoint); err != nil {
+	if err := ValidateEndpointForOrigin(meta.AuthorizationEndpoint, canonical); err != nil {
 		return nil, err
 	}
 
@@ -90,6 +96,7 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		setCallbackSecurityHeaders(w)
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -108,8 +115,8 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 			}})
 			return
 		}
-		if errCode := strings.TrimSpace(q.Get("error")); errCode != "" {
-			desc := strings.TrimSpace(q.Get("error_description"))
+		if errCode := SanitizeTerminalText(q.Get("error")); errCode != "" {
+			desc := SanitizeTerminalText(q.Get("error_description"))
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(callbackErrorHTML))
@@ -151,6 +158,8 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 	go func() {
 		_ = srv.Serve(ln)
@@ -208,17 +217,17 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 		"code_verifier": {pkce.Verifier},
 	}
 
-	status, body, err := postFormJSON(ctx, meta.TokenEndpoint, form, opts.HTTPClient)
+	status, body, err := postFormJSON(ctx, meta.TokenEndpoint, canonical, form, opts.HTTPClient)
 	if err != nil {
 		return nil, err
 	}
 	tr, parseErr := parseTokenResponse(status, body)
 	if status < 200 || status >= 300 || (tr != nil && tr.Error != "") {
 		detail := fmt.Sprintf("HTTP %d", status)
-		if tr != nil && tr.ErrorDescription != "" {
-			detail = tr.ErrorDescription
-		} else if tr != nil && tr.Error != "" {
-			detail = tr.Error
+		if tr != nil && SanitizeTerminalText(tr.ErrorDescription) != "" {
+			detail = SanitizeTerminalText(tr.ErrorDescription)
+		} else if tr != nil && SanitizeTerminalText(tr.Error) != "" {
+			detail = SanitizeTerminalText(tr.Error)
 		}
 		return nil, &AuthError{
 			CodeStr:    ErrCodeOAuthError,
@@ -259,7 +268,7 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 		return nil, err
 	}
 
-	status, body, err := postFormJSON(ctx, meta.DeviceAuthorizationEndpoint, url.Values{
+	status, body, err := postFormJSON(ctx, meta.DeviceAuthorizationEndpoint, canonical, url.Values{
 		"client_id": {clientID},
 		"scope":     {scope},
 	}, opts.HTTPClient)
@@ -288,11 +297,11 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 	if err := json.Unmarshal(body, &devResp); err != nil {
 		return nil, fmt.Errorf("decoding device authorization response: %w", err)
 	}
-	if devResp.Error != "" {
+	if errCode := SanitizeTerminalText(devResp.Error); errCode != "" {
 		return nil, &AuthError{
 			CodeStr:    ErrCodeOAuthError,
 			StatusCode: status,
-			Message:    fmt.Sprintf("Device authorization error (%s): %s", devResp.Error, devResp.ErrorDescription),
+			Message:    fmt.Sprintf("Device authorization error (%s): %s", errCode, SanitizeTerminalText(devResp.ErrorDescription)),
 		}
 	}
 	if strings.TrimSpace(devResp.DeviceCode) == "" || strings.TrimSpace(devResp.UserCode) == "" || strings.TrimSpace(devResp.VerificationURI) == "" {
@@ -302,12 +311,22 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 			Message:    "Device authorization response missing required fields (device_code, user_code, verification_uri).",
 		}
 	}
-	if err := ValidateEndpointURL(devResp.VerificationURI); err != nil {
-		return nil, err
+	if err := ValidateEndpointForOrigin(devResp.VerificationURI, canonical); err != nil {
+		return nil, &AuthError{
+			CodeStr:    ErrCodeOAuthError,
+			StatusCode: http.StatusBadGateway,
+			Message:    SanitizeTerminalText(err.Error()),
+			Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
+		}
 	}
-	if devResp.VerificationURIComplete != "" {
-		if err := ValidateEndpointURL(devResp.VerificationURIComplete); err != nil {
-			return nil, err
+	if strings.TrimSpace(devResp.VerificationURIComplete) != "" {
+		if err := ValidateEndpointForOrigin(devResp.VerificationURIComplete, canonical); err != nil {
+			return nil, &AuthError{
+				CodeStr:    ErrCodeOAuthError,
+				StatusCode: http.StatusBadGateway,
+				Message:    SanitizeTerminalText(err.Error()),
+				Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
+			}
 		}
 	}
 
@@ -324,7 +343,7 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 		opts.OnPrompt(DeviceCodePrompt{
 			VerificationURI:         devResp.VerificationURI,
 			VerificationURIComplete: devResp.VerificationURIComplete,
-			UserCode:                devResp.UserCode,
+			UserCode:                SanitizeTerminalText(devResp.UserCode),
 			ExpiresIn:               expiresIn,
 			Interval:                intervalSecs,
 		})
@@ -339,7 +358,8 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 	deadline := time.Now().Add(time.Duration(expiresIn) * time.Second)
 
 	for {
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return nil, &AuthError{
 				CodeStr:    ErrCodeAuthExpired,
 				StatusCode: http.StatusRequestTimeout,
@@ -347,11 +367,15 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 				Suggestion: "Run `laevitas login --device` to generate a new code.",
 			}
 		}
-		if err := sleepFn(ctx, interval); err != nil {
+		waitDur := interval
+		if waitDur > remaining {
+			waitDur = remaining
+		}
+		if err := sleepFn(ctx, waitDur); err != nil {
 			return nil, err
 		}
 
-		pollStatus, pollBody, err := postFormJSON(ctx, meta.TokenEndpoint, url.Values{
+		pollStatus, pollBody, err := postFormJSON(ctx, meta.TokenEndpoint, canonical, url.Values{
 			"grant_type":  {DeviceGrantType},
 			"device_code": {devResp.DeviceCode},
 			"client_id":   {clientID},
@@ -368,8 +392,8 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 		errCode := ""
 		errDesc := ""
 		if tr != nil {
-			errCode = strings.TrimSpace(tr.Error)
-			errDesc = strings.TrimSpace(tr.ErrorDescription)
+			errCode = SanitizeTerminalText(tr.Error)
+			errDesc = SanitizeTerminalText(tr.ErrorDescription)
 		}
 
 		switch errCode {

@@ -18,6 +18,7 @@ import (
 	"github.com/laevitas/cli/internal/cmdutil"
 	"github.com/laevitas/cli/internal/completer"
 	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/output"
 	"github.com/laevitas/cli/internal/version"
 )
@@ -57,8 +58,8 @@ func runInteractive() error {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
-	// If no API key, wallet key, or internal token, run inline onboarding before entering the REPL
-	if cfg.APIKey == "" && cfg.WalletKey == "" && cfg.InternalToken == "" {
+	// If no internal token, API key, wallet key, or OAuth session, run inline onboarding before entering the REPL
+	if cfg.InternalToken == "" && cfg.APIKey == "" && cfg.WalletKey == "" && !oauth.HasToken(cfg.BaseURL) {
 		bold := "\033[1m"
 		dim := "\033[2m"
 		reset := "\033[0m"
