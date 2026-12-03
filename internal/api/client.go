@@ -508,9 +508,10 @@ func isNetworkError(err error) bool {
 
 const maxRetries = 3
 
-// isAllowedInternalHost validates that rawURL targets an explicit in-cluster or
-// loopback host before X-Internal-Service is ever attached. Public or arbitrary
-// hosts are refused fail-closed so the internal token can never leak off-cluster.
+// isAllowedInternalHost validates that rawURL targets an explicit API v2
+// in-cluster service host or loopback host before X-Internal-Service is ever
+// attached. Any other host (including other in-cluster services) is refused
+// fail-closed so the internal token can never leak outside API v2.
 func isAllowedInternalHost(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
@@ -524,8 +525,9 @@ func isAllowedInternalHost(rawURL string) bool {
 		"127.0.0.1",
 		"::1":
 		return true
+	default:
+		return false
 	}
-	return strings.HasSuffix(host, ".svc.cluster.local") && len(host) > len(".svc.cluster.local")
 }
 
 // Do performs an authenticated API request and returns the raw body.
@@ -535,7 +537,7 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 	if c.internalToken != "" && !isAllowedInternalHost(c.baseURL) {
 		return nil, &APIError{
 			StatusCode: http.StatusForbidden,
-			Message:    fmt.Sprintf("Refused to send internal service token to non-internal host %q. Allowed hosts: *.svc.cluster.local, localhost, 127.0.0.1, ::1.", c.baseURL),
+			Message:    fmt.Sprintf("Refused to send internal service token to non-allowlisted host %q. Allowed hosts: svc-apiv2.prod.svc.cluster.local, svc-apiv2-dev.dev.svc.cluster.local, localhost, 127.0.0.1, ::1.", c.baseURL),
 			Endpoint:   path,
 		}
 	}

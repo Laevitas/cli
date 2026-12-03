@@ -203,7 +203,6 @@ func TestInternalTokenHostAllowlistFailClosed(t *testing.T) {
 	allowed := []string{
 		"http://svc-apiv2.prod.svc.cluster.local:8080",
 		"http://svc-apiv2-dev.dev.svc.cluster.local:8080",
-		"http://custom.ns.svc.cluster.local",
 		"http://localhost:8080",
 		"http://127.0.0.1:9000",
 		"http://[::1]:8080",
@@ -217,6 +216,8 @@ func TestInternalTokenHostAllowlistFailClosed(t *testing.T) {
 	disallowed := []string{
 		"https://apiv2.laevitas.ch",
 		"https://evil.example",
+		"http://other-service.prod.svc.cluster.local",
+		"http://custom.ns.svc.cluster.local",
 		"https://svc.cluster.local",
 		"http://evil.svc.cluster.local.attacker.com",
 		"",
@@ -227,18 +228,20 @@ func TestInternalTokenHostAllowlistFailClosed(t *testing.T) {
 		}
 	}
 
-	client := NewClient(&config.Config{
-		BaseURL:       "https://apiv2.laevitas.ch",
-		InternalToken: "cluster-secret-do-not-leak",
-		APIKey:        "customer-key-must-not-fallback",
-	})
-	_, err := client.Get("/api/v1/health", nil)
-	if err == nil {
-		t.Fatal("expected non-internal host to be refused fail-closed")
-	}
-	apiErr, ok := err.(*APIError)
-	if !ok || apiErr.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 *APIError, got %T: %v", err, err)
+	for _, blockedURL := range []string{"https://apiv2.laevitas.ch", "http://other-service.prod.svc.cluster.local"} {
+		client := NewClient(&config.Config{
+			BaseURL:       blockedURL,
+			InternalToken: "cluster-secret-do-not-leak",
+			APIKey:        "customer-key-must-not-fallback",
+		})
+		_, err := client.Get("/api/v1/health", nil)
+		if err == nil {
+			t.Fatalf("expected non-allowlisted host %q to be refused fail-closed", blockedURL)
+		}
+		apiErr, ok := err.(*APIError)
+		if !ok || apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("host %q: expected 403 *APIError, got %T: %v", blockedURL, err, err)
+		}
 	}
 }
 
