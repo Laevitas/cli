@@ -592,17 +592,24 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 			t.Fatalf("resolveOAuthOrigin(prod) = %q, want https://apiv2.laevitas.ch", got)
 		}
 
-		// Save a prod OAuth token, then try sending it to dev or arbitrary host -> must fail closed!
-		if err := oauth.SaveToken(&oauth.Token{
-			Origin:      "https://apiv2.laevitas.ch",
-			ClientID:    oauth.DefaultClientID,
-			AccessToken: "prod-oauth-token-never-leak",
-			ExpiresAt:   time.Now().UTC().Add(1 * time.Hour),
-		}); err != nil {
-			t.Fatal(err)
+		// Save prod & dev OAuth tokens, then verify gateway/cross-env/arbitrary hosts are refused fail-closed.
+		for _, origin := range []string{"https://apiv2.laevitas.ch", "https://apiv2.devitas.ch"} {
+			if err := oauth.SaveToken(&oauth.Token{
+				Origin:      origin,
+				ClientID:    oauth.DefaultClientID,
+				AccessToken: "oauth-token-never-leak-" + origin,
+				ExpiresAt:   time.Now().UTC().Add(1 * time.Hour),
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 
-		for _, badBackend := range []string{"https://be.devitas.ch", "https://evil.example"} {
+		for _, badBackend := range []string{
+			"https://api.laevitas.ch",
+			"https://api.devitas.ch",
+			"https://be.devitas.ch",
+			"https://evil.example",
+		} {
 			_, err := Run(context.Background(), Options{
 				Question:    "hello",
 				SessionID:   "sess-1",
@@ -611,7 +618,24 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 			})
 			var cliErr *cmdutil.CLIError
 			if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
-				t.Fatalf("backend %q: expected 403 ASK_AUTH_REQUIRED environment mismatch, got %v", badBackend, err)
+				t.Fatalf("prod OAuth -> backend %q: expected 403 ASK_AUTH_REQUIRED refusal, got %v", badBackend, err)
+			}
+		}
+
+		for _, badBackend := range []string{
+			"https://api.devitas.ch",
+			"https://api.laevitas.ch",
+			"https://be.laevitas.ch",
+		} {
+			_, err := Run(context.Background(), Options{
+				Question:    "hello",
+				SessionID:   "sess-1",
+				BackendURL:  badBackend,
+				OAuthOrigin: "https://apiv2.devitas.ch",
+			})
+			var cliErr *cmdutil.CLIError
+			if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
+				t.Fatalf("dev OAuth -> backend %q: expected 403 ASK_AUTH_REQUIRED refusal, got %v", badBackend, err)
 			}
 		}
 	})

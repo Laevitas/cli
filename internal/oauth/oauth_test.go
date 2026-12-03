@@ -858,3 +858,257 @@ func TestUserInfoHistoryMonthsAndSanitizeTerminalText(t *testing.T) {
 		t.Fatalf("SanitizeTerminalText returned %q", sanitized)
 	}
 }
+
+func TestSaveTokenTightensExistingDirectoryPermissionsTo0700(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permission check not applicable on Windows")
+	}
+	cfgDir := filepath.Join(t.TempDir(), "laevitas-loose")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LAEVITAS_CONFIG_DIR", cfgDir)
+
+	origin := "https://apiv2.laevitas.ch"
+	if err := SaveToken(&Token{
+		Origin:       origin,
+		ClientID:     DefaultClientID,
+		AccessToken:  "tighten-dir-access",
+		RefreshToken: "tighten-dir-refresh",
+		ExpiresAt:    time.Now().UTC().Add(1 * time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveToken failed: %v", err)
+	}
+
+	dirInfo, err := os.Stat(cfgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("config dir mode = %o, want 0700", dirInfo.Mode().Perm())
+	}
+
+	tokPath, err := TokenPath(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileInfo, err := os.Stat(tokPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("token file mode = %o, want 0600", fileInfo.Mode().Perm())
+	}
+}
+
+func TestCrossProcessFileLockReloadHitSkipsNetwork(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+	var (
+		mu         sync.Mutex
+		tokenCalls int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			mu.Lock()
+			tokenCalls++
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	// Seed an expired token that needs refresh.
+	if err := SaveToken(&Token{
+		Origin:       srv.URL,
+		ClientID:     DefaultClientID,
+		AccessToken:  "stale-access",
+		RefreshToken: "refresh-v1",
+		ExpiresAt:    time.Now().UTC().Add(-1 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tokPath, err := TokenPath(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate another process holding the OS file lock while rotating the token.
+	unlockOther, err := acquireRefreshFileLock(context.Background(), tokPath+".lock")
+	if err != nil {
+		t.Fatalf("acquireRefreshFileLock failed: %v", err)
+	}
+
+	done := make(chan struct {
+		tok *Token
+		err error
+	}, 1)
+	go func() {
+		tok, rErr := RefreshAccessToken(context.Background(), srv.URL, nil, false)
+		done <- struct {
+			tok *Token
+			err error
+		}{tok, rErr}
+	}()
+
+	// Wait briefly to confirm RefreshAccessToken blocks on the OS lock.
+	select {
+	case res := <-done:
+		unlockOther()
+		t.Fatalf("RefreshAccessToken did not wait for OS file lock: tok=%+v err=%v", res.tok, res.err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Simulate the other process persisting a freshly rotated token before unlocking.
+	if err := SaveToken(&Token{
+		Origin:       srv.URL,
+		ClientID:     DefaultClientID,
+		AccessToken:  "rotated-by-other-process",
+		RefreshToken: "refresh-v2",
+		ExpiresAt:    time.Now().UTC().Add(1 * time.Hour),
+	}); err != nil {
+		unlockOther()
+		t.Fatal(err)
+	}
+	unlockOther()
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("RefreshAccessToken failed after lock release: %v", res.err)
+	}
+	if res.tok == nil || res.tok.AccessToken != "rotated-by-other-process" || res.tok.RefreshToken != "refresh-v2" {
+		t.Fatalf("expected rotated token from disk, got %+v", res.tok)
+	}
+	mu.Lock()
+	gotCalls := tokenCalls
+	mu.Unlock()
+	if gotCalls != 0 {
+		t.Fatalf("expected 0 /oauth/token network calls on reload hit, got %d", gotCalls)
+	}
+}
+
+func TestInvalidGrantConditionalDeletePreservesNewerToken(t *testing.T) {
+	t.Run("deletes local file when disk still holds failed refresh token", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/oauth/token" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		if err := SaveToken(&Token{
+			Origin:       srv.URL,
+			ClientID:     DefaultClientID,
+			AccessToken:  "old-acc",
+			RefreshToken: "same-old-refresh",
+			ExpiresAt:    time.Now().UTC().Add(-5 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := RefreshAccessToken(context.Background(), srv.URL, nil, false)
+		var authErr *AuthError
+		if !errors.As(err, &authErr) || authErr.Code() != ErrCodeAuthExpired {
+			t.Fatalf("expected AUTH_EXPIRED, got %v", err)
+		}
+		if HasToken(srv.URL) {
+			t.Fatal("expected dead token file to be cleared when disk still has same failed refresh token")
+		}
+	})
+
+	t.Run("preserves newer fresh token written concurrently during invalid_grant", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/oauth/token" {
+				// Simulate a newer login/rotation writing a different refresh token to disk
+				// before invalid_grant arrives.
+				_ = SaveToken(&Token{
+					Origin:       srv.URL,
+					ClientID:     DefaultClientID,
+					AccessToken:  "newer-fresh-access",
+					RefreshToken: "newer-refresh-v2",
+					ExpiresAt:    time.Now().UTC().Add(1 * time.Hour),
+				})
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		if err := SaveToken(&Token{
+			Origin:       srv.URL,
+			ClientID:     DefaultClientID,
+			AccessToken:  "old-acc",
+			RefreshToken: "old-refresh-v1",
+			ExpiresAt:    time.Now().UTC().Add(-5 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		tok, err := RefreshAccessToken(context.Background(), srv.URL, nil, false)
+		if err != nil {
+			t.Fatalf("expected newer fresh token to be returned instead of error, got %v", err)
+		}
+		if tok == nil || tok.AccessToken != "newer-fresh-access" || tok.RefreshToken != "newer-refresh-v2" {
+			t.Fatalf("unexpected token: %+v", tok)
+		}
+		stored, loadErr := LoadToken(srv.URL)
+		if loadErr != nil || stored.RefreshToken != "newer-refresh-v2" {
+			t.Fatalf("newer token file was clobbered: err=%v stored=%+v", loadErr, stored)
+		}
+	})
+
+	t.Run("preserves newer expired token without deleting on invalid_grant", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/oauth/token" {
+				_ = SaveToken(&Token{
+					Origin:       srv.URL,
+					ClientID:     DefaultClientID,
+					AccessToken:  "newer-but-expired-access",
+					RefreshToken: "newer-refresh-v3",
+					ExpiresAt:    time.Now().UTC().Add(-1 * time.Minute),
+				})
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		if err := SaveToken(&Token{
+			Origin:       srv.URL,
+			ClientID:     DefaultClientID,
+			AccessToken:  "old-acc",
+			RefreshToken: "old-refresh-v1",
+			ExpiresAt:    time.Now().UTC().Add(-5 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := RefreshAccessToken(context.Background(), srv.URL, nil, false)
+		var authErr *AuthError
+		if !errors.As(err, &authErr) || authErr.Code() != ErrCodeAuthExpired {
+			t.Fatalf("expected AUTH_EXPIRED, got %v", err)
+		}
+		stored, loadErr := LoadToken(srv.URL)
+		if loadErr != nil || stored.RefreshToken != "newer-refresh-v3" {
+			t.Fatalf("newer token file must be preserved when refresh token differs: err=%v stored=%+v", loadErr, stored)
+		}
+	})
+}

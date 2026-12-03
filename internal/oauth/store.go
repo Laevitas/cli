@@ -31,6 +31,17 @@ type Token struct {
 	Plan         string    `json:"plan,omitempty"`
 }
 
+// IsExpired reports whether the access token is empty or expires within skew.
+func (t *Token) IsExpired(skew time.Duration) bool {
+	if t == nil || strings.TrimSpace(t.AccessToken) == "" {
+		return true
+	}
+	if t.ExpiresAt.IsZero() {
+		return false
+	}
+	return time.Until(t.ExpiresAt) <= skew
+}
+
 // isLoopbackHost reports whether host is an explicit loopback hostname or IP.
 func isLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))

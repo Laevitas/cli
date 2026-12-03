@@ -40,10 +40,12 @@ func ValidAccessToken(ctx context.Context, origin string, httpClient *http.Clien
 }
 
 // RefreshAccessToken loads the stored OAuth token for origin. When forceRefresh
-// is true or the access token is empty / expiring within 60s, it acquires a
-// per-origin lock, re-checks disk state, exchanges the refresh token at
-// POST /oauth/token, persists rotated tokens (0600), and returns the updated Token.
-// On invalid_grant, it immediately clears the dead local token file.
+// is true or the access token is empty / expiring within 60s, it acquires both
+// an in-process per-origin mutex and a cross-process OS file lock, reloads disk
+// state, exchanges the refresh token at POST /oauth/token, persists rotated
+// tokens (0600), and returns the updated Token.
+// On invalid_grant, it reloads disk state first and only clears the local file
+// if disk still holds the exact refresh token that failed.
 func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Client, forceRefresh bool) (*Token, error) {
 	canonical, err := CanonicalOrigin(origin)
 	if err != nil {
@@ -54,27 +56,38 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 		return nil, err
 	}
 
-	tokenIsFresh := func(t *Token) bool {
-		return strings.TrimSpace(t.AccessToken) != "" &&
-			(t.ExpiresAt.IsZero() || time.Until(t.ExpiresAt) > RefreshSkew)
-	}
-
-	if !forceRefresh && tokenIsFresh(tok) {
+	if !forceRefresh && !tok.IsExpired(RefreshSkew) {
 		return tok, nil
 	}
 
 	initialAccess := tok.AccessToken
+	initialRefresh := tok.RefreshToken
 
 	mu := originRefreshMutex(canonical)
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Re-read after acquiring lock in case a concurrent caller already rotated the token.
+	tokenPath, err := TokenPath(canonical)
+	if err != nil {
+		return nil, err
+	}
+	unlockFile, err := acquireRefreshFileLock(ctx, tokenPath+".lock")
+	if err != nil {
+		return nil, err
+	}
+	defer unlockFile()
+
+	// Reload after acquiring both locks in case another goroutine or process
+	// already rotated the single-use refresh token while we waited.
 	latest, err := LoadToken(canonical)
 	if err != nil {
 		return nil, err
 	}
-	if !forceRefresh && tokenIsFresh(latest) {
+	if !forceRefresh && !latest.IsExpired(RefreshSkew) {
+		return latest, nil
+	}
+	if strings.TrimSpace(latest.RefreshToken) != "" && strings.TrimSpace(initialRefresh) != "" &&
+		latest.RefreshToken != initialRefresh && strings.TrimSpace(latest.AccessToken) != "" {
 		return latest, nil
 	}
 	if forceRefresh && strings.TrimSpace(latest.AccessToken) != "" && latest.AccessToken != initialAccess {
@@ -82,7 +95,11 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 	}
 	tok = latest
 
-	if strings.TrimSpace(tok.RefreshToken) == "" {
+	oldRefreshToken := strings.TrimSpace(tok.RefreshToken)
+	if oldRefreshToken == "" {
+		oldRefreshToken = strings.TrimSpace(initialRefresh)
+	}
+	if oldRefreshToken == "" {
 		return nil, &AuthError{
 			CodeStr:    ErrCodeAuthExpired,
 			StatusCode: http.StatusUnauthorized,
@@ -103,7 +120,7 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {tok.RefreshToken},
+		"refresh_token": {oldRefreshToken},
 		"client_id":     {clientID},
 	}
 
@@ -121,7 +138,23 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 			errDesc = SanitizeTerminalText(tr.ErrorDescription)
 		}
 		if strings.EqualFold(errCode, "invalid_grant") {
-			_ = ClearToken(canonical)
+			// Reload disk state before deleting: never clobber a newer rotated
+			// token written by another process.
+			onDisk, loadErr := LoadToken(canonical)
+			if loadErr == nil && onDisk != nil && strings.TrimSpace(onDisk.RefreshToken) != "" && onDisk.RefreshToken != oldRefreshToken {
+				if !onDisk.IsExpired(RefreshSkew) {
+					return onDisk, nil
+				}
+				return nil, &AuthError{
+					CodeStr:    ErrCodeAuthExpired,
+					StatusCode: http.StatusUnauthorized,
+					Message:    "OAuth refresh failed (invalid_grant), but a newer local session exists and was preserved.",
+					Suggestion: "Retry your command or run `laevitas login`.",
+				}
+			}
+			if loadErr == nil && onDisk != nil && onDisk.RefreshToken == oldRefreshToken {
+				_ = ClearToken(canonical)
+			}
 			return nil, &AuthError{
 				CodeStr:    ErrCodeAuthExpired,
 				StatusCode: http.StatusUnauthorized,
@@ -151,7 +184,19 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 		}
 	}
 
+	// Re-read under lock before saving to preserve any fresher account metadata.
 	updated := *tok
+	if onDisk, loadErr := LoadToken(canonical); loadErr == nil && onDisk != nil {
+		if updated.Email == "" {
+			updated.Email = onDisk.Email
+		}
+		if updated.UserID == "" {
+			updated.UserID = onDisk.UserID
+		}
+		if updated.Plan == "" {
+			updated.Plan = onDisk.Plan
+		}
+	}
 	updated.Origin = canonical
 	updated.ClientID = clientID
 	updated.AccessToken = tr.AccessToken

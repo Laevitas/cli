@@ -309,9 +309,9 @@ func resolveOAuthOrigin(explicit, backendURL string) string {
 	// from the target backend host so dev/prod environments never cross-pollinate.
 	if bu, err := url.Parse(strings.TrimSpace(backendURL)); err == nil && bu.Host != "" {
 		switch strings.ToLower(strings.TrimSuffix(bu.Hostname(), ".")) {
-		case "be.devitas.ch", "api.devitas.ch":
+		case "be.devitas.ch":
 			return "https://apiv2.devitas.ch"
-		case "be.laevitas.ch", "api.laevitas.ch":
+		case "be.laevitas.ch":
 			return "https://apiv2.laevitas.ch"
 		}
 	}
@@ -352,9 +352,9 @@ func validateAskOAuthTarget(oauthOrigin, backendURL string) error {
 	allowed := false
 	switch {
 	case oauthHost == "apiv2.laevitas.ch":
-		allowed = backendHost == "be.laevitas.ch" || backendHost == "api.laevitas.ch"
+		allowed = backendHost == "be.laevitas.ch"
 	case oauthHost == "apiv2.devitas.ch":
-		allowed = backendHost == "be.devitas.ch" || backendHost == "api.devitas.ch"
+		allowed = backendHost == "be.devitas.ch"
 	case isLoopbackHostname(oauthHost):
 		allowed = isLoopbackHostname(backendHost)
 	default:

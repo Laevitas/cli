@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -82,12 +83,18 @@ func ClearCreditTokenFor(origin, wallet string) {
 	}
 }
 
-// Atomic replacement also corrects an existing file's permissions.
+// Atomic replacement also corrects an existing directory and file's permissions.
 func WritePrivateFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".credential-*")
+	if runtime.GOOS != "windows" && runtime.GOOS != "js" {
+		if err := os.Chmod(dir, 0700); err != nil {
+			return err
+		}
+	}
+	f, err := os.CreateTemp(dir, ".credential-*")
 	if err != nil {
 		return err
 	}
