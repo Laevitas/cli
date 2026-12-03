@@ -45,17 +45,20 @@ func printBanner() {
 var replCompleter *completer.Completer
 
 func runInteractive() error {
+	if err := cmdutil.RequireTTY("interactive REPL (bare `laevitas`)", "Run a subcommand directly, e.g. `laevitas commands --read-only -o json` or `laevitas options snapshot --currency BTC -o json`."); err != nil {
+		return err
+	}
 	printBanner()
 
 	// Load config and create a persistent API client
-	cfg, err := config.Load()
+	cfg, err := cmdutil.LoadConfig()
 	if err != nil {
 		output.Errorf("Loading config: %s", err)
 		return err
 	}
 
-	// If no API key and no wallet key, run inline onboarding before entering the REPL
-	if cfg.APIKey == "" && cfg.WalletKey == "" {
+	// If no API key, wallet key, or internal token, run inline onboarding before entering the REPL
+	if cfg.APIKey == "" && cfg.WalletKey == "" && cfg.InternalToken == "" {
 		bold := "\033[1m"
 		dim := "\033[2m"
 		reset := "\033[0m"
@@ -370,12 +373,21 @@ func executeREPLCommand(line string, client *api.Client) {
 func resetFlags() {
 	outputFormat = "auto"
 	exchange = ""
+	baseURL = ""
+	verifiedOnly = false
 	verbose = false
 	noChart = false
 	wide = false
 	widthOverride = 0
+	cmdutil.OutputFormat = "auto"
+	cmdutil.OutputExplicit = false
+	cmdutil.BaseURL = ""
+	cmdutil.VerifiedOnly = false
+	cmdutil.VerifiedOnlyExplicit = false
 	rootCmd.PersistentFlags().Set("output", "auto")
 	rootCmd.PersistentFlags().Set("exchange", "")
+	rootCmd.PersistentFlags().Set("base-url", "")
+	rootCmd.PersistentFlags().Set("verified-only", "false")
 	rootCmd.PersistentFlags().Set("verbose", "false")
 	rootCmd.PersistentFlags().Set("no-chart", "false")
 	rootCmd.PersistentFlags().Set("wide", "false")

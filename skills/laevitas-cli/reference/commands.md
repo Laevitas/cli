@@ -1,12 +1,27 @@
 # Commands & instrument formats
 
-Every command group, its subcommands, and the instrument-name format each expects. For the authoritative live list use `laevitas commands -o json` — it emits one entry per command with `path`, `args`, `flags`, `examples`, `requires_auth`, `streaming`, and `output_modes`.
+Every command group, its subcommands, and the instrument-name format each expects. For the authoritative live list use `laevitas commands --read-only -o json` — it emits one entry per command with `path`, `read_only`, `intent`, `answers`, `args`, `flags`, `examples`, `requires_auth`, `streaming`, and `output_modes`.
+
+## Quick intent table
+
+| Trader question | Command |
+|---|---|
+| Largest options block trades (up to 30d) | `laevitas options trades --currency BTC --block-only --sort notional --top-n 10 -p 30d -o json` |
+| Multi-day top block trades grouped by block ID | `laevitas options trades-summary --currency BTC --group-by block_trade_id --block-only --sort-by notional -p 7d -n 10 -o json` |
+| All legs of a specific block trade | `laevitas options trades --currency BTC --block-trade-id <id> -o json` |
+| Single option live mark, IV, Greeks, OI | `laevitas options snapshot --instrument BTC-27MAR26-100000-C -o json` |
+| Dealer GEX & gamma flip summary | `laevitas options gex latest --currency BTC -o json` |
+| Dealer GEX call/put walls by strike | `laevitas options gex strikes --currency BTC -o json` |
+| Dealer GEX spot profile / zero-gamma curve | `laevitas options gex profile --currency BTC -o json` |
+| Single perp / future / spot live snapshot | `laevitas perps\|futures\|spot snapshot --instrument <name> -o json` |
+| Realized vol vs implied vol | `laevitas analytics realized-volatility --instrument BTC-PERPETUAL --window-days 30 -o json` |
+| Ask the Laevitas AI analyst (user account login) | `laevitas ask "<question>" [--follow-up] [-o json]` |
 
 ## Futures (dated contracts)
 
 ```bash
 laevitas futures catalog [--exchange deribit|binance]
-laevitas futures snapshot --currency BTC|ETH
+laevitas futures snapshot [--currency BTC|ETH] [--instrument <instrument>] [--date ISO]
 laevitas futures ohlcvt <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
 laevitas futures oi <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
 laevitas futures carry <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
@@ -26,7 +41,7 @@ Instrument format: `BTC-27MAR26`, `ETH-26JUN26` (currency-DDMMMYY expiry).
 
 ```bash
 laevitas perps catalog [--exchange deribit|binance]
-laevitas perps snapshot [--currency BTC|ETH]
+laevitas perps snapshot [--currency BTC|ETH] [--instrument <instrument>] [--date ISO]
 laevitas perps carry <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
 laevitas perps ohlcvt <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
 laevitas perps oi <instrument> [-p PERIOD] [-r RESOLUTION]
@@ -48,10 +63,11 @@ Deribit instruments: `BTC-PERPETUAL`, `ETH-PERPETUAL`. Binance: `BTCUSDT`, `ETHU
 
 ```bash
 laevitas options catalog
-laevitas options snapshot --currency BTC|ETH
+laevitas options snapshot --currency BTC|ETH | --instrument <instrument> [--date ISO]
 laevitas options flow --currency BTC|ETH [--min-premium N] [--top-n N]
-laevitas options trades --currency BTC|ETH [--direction buy|sell] [--type C|P] [--maturity 28MAR26] [--block-only] [--sort premium_usd] [--sort-dir DESC]
+laevitas options trades --currency BTC|ETH [--block-trade-id ID] [--direction buy|sell] [--type C|P] [--maturity 28MAR26] [--block-only] [--sort premium_usd|notional|amount|timestamp] [--top-n N] [-p 30d]
 laevitas options trades --instrument <instrument>
+laevitas options trades-summary --currency BTC|ETH --group-by exchange|instrument_name|strike|maturity|option_type|direction|strategy|block_trade_id [--sort-by volume|notional|premium_usd] [--block-only] [-p PERIOD] [-n LIMIT]
 laevitas options ohlcvt <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
 laevitas options oi <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
 laevitas options volatility <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
@@ -63,6 +79,17 @@ laevitas options metadata <instrument>
 ```
 
 Instrument format: `BTC-27MAR26-70000-C` (currency-maturity-strike-type; `C` = call, `P` = put).
+
+### Dealer GEX (under options)
+
+```bash
+laevitas options gex catalog [--currency BTC] [--exchange deribit]
+laevitas options gex latest --currency BTC|ETH [--date ISO] [--expiry 28MAR26]
+laevitas options gex history --currency BTC|ETH [--expiry 28MAR26] [-p PERIOD] [--start ISO] [--end ISO] [--sort-dir ASC|DESC] [-n LIMIT]
+laevitas options gex strikes --currency BTC|ETH [--date ISO] [--expiry 28MAR26] [--strike-min N] [--strike-max N] [--contribution-basis BASIS] [--min-abs-contribution N] [-n LIMIT] [--sort-dir ASC|DESC]
+laevitas options gex term-structure --currency BTC|ETH [--date ISO] [--expiry 28MAR26] [-n LIMIT] [--sort-dir ASC|DESC]
+laevitas options gex profile --currency BTC|ETH [--date ISO] [--expiry 28MAR26] [--strike-min N] [--strike-max N] [--contribution-basis BASIS] [--min-abs-contribution N] [-n LIMIT]
+```
 
 ### Volatility surface (under options)
 
@@ -78,7 +105,7 @@ Returns ATM IV, 25-delta call/put IV, skew, and butterfly per maturity/tenor. No
 
 ```bash
 laevitas spot catalog [--exchange binance|coinbase|bybit|okx|kraken] [--currency BTC] [--quote-currency USDT|USDC|USD] [-n LIMIT]
-laevitas spot snapshot --exchange binance [--currency BTC] [--quote-currency USDT] [--date ISO]
+laevitas spot snapshot --exchange binance [--currency BTC] [--instrument BTCUSDT] [--quote-currency USDT] [--date ISO]
 laevitas spot metadata <instrument> --exchange binance
 laevitas spot ohlcvt <instrument> [-p PERIOD] [-r RESOLUTION] [-n LIMIT]
 laevitas spot ticker <instrument> [-p PERIOD] [-r RESOLUTION]
@@ -127,15 +154,24 @@ laevitas predictions metadata <instrument>
 
 Instrument format: `{market-slug}-YES` or `{market-slug}-NO`. The `close` of a `-YES` market is the implied probability (0–1). Discover slugs with `predictions catalog --keyword <term>`.
 
+## AI Assistant (`laevitas ask`)
+
+```bash
+laevitas ask "<question>" [--agent ID] [--session ID] [--follow-up] [--backend-url URL] [-o json]
+```
+
+Uses your personal Laevitas dashboard login (`LAEVITAS_ACCESS_TOKEN` or `~/.config/laevitas/session.json` with automatic refresh). Never uses `LAEVITAS_API_KEY` or `LAEVITAS_INTERNAL_TOKEN`.
+
 ## Local / setup commands (no auth)
 
 ```bash
-laevitas version              # current version (no leading v internally)
-laevitas commands -o json     # machine-readable command manifest
-laevitas doctor               # health check: config, auth, API, WS, wallet
+laevitas version                   # current version (no leading v internally)
+laevitas commands --read-only      # intent-mapped read-only manifest (JSON default)
+laevitas agent sample --offline    # deterministic embedded synthetic sample (no network)
+laevitas doctor                    # health check: config, auth, API, WS, wallet
 laevitas config init|show|set|unset|path
 laevitas wallet show|init|set-key|unset|address|credits
-laevitas update               # self-update from GitHub Releases
+laevitas update                    # self-update from GitHub Releases
 ```
 
 ## Common multi-step patterns

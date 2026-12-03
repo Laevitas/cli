@@ -1,0 +1,1155 @@
+package ask
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/laevitas/cli/internal/browser"
+	"github.com/laevitas/cli/internal/cmdutil"
+	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/output"
+	"github.com/laevitas/cli/internal/version"
+)
+
+// DefaultBackendURL is the production Laevitas backend origin serving /assistant/*.
+const DefaultBackendURL = "https://be.laevitas.ch"
+
+const (
+	sessionFileName  = "session.json"
+	askStateFileName = "ask-session.json"
+)
+
+// AskStep records a single sanitized agent tool step observed during a run.
+type AskStep struct {
+	Label  string `json:"label"`
+	Detail string `json:"detail,omitempty"`
+	Status string `json:"status"`
+}
+
+// AskResult is the structured payload emitted in `-o json` mode for `laevitas ask`.
+type AskResult struct {
+	SessionID  string    `json:"session_id"`
+	RunID      string    `json:"run_id"`
+	AgentID    string    `json:"agent_id"`
+	Answer     string    `json:"answer"`
+	Steps      []AskStep `json:"steps"`
+	PanelLinks []string  `json:"panel_links"`
+	Status     string    `json:"status"`
+}
+
+// Options controls a single `laevitas ask` execution.
+type Options struct {
+	Question   string
+	AgentID    string
+	SessionID  string
+	FollowUp   bool
+	BackendURL string
+	JSONOutput bool
+	HTTPClient *http.Client
+	Out        io.Writer
+	ErrOut     io.Writer
+}
+
+type storedSession struct {
+	AccessToken  string    `json:"access_token"`
+	RefreshToken string    `json:"refresh_token,omitempty"`
+	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+}
+
+type askLocalState struct {
+	LastSessionID string    `json:"last_session_id"`
+	AgentID       string    `json:"agent_id,omitempty"`
+	BackendURL    string    `json:"backend_url,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+}
+
+var askFlags struct {
+	AgentID    string
+	SessionID  string
+	FollowUp   bool
+	BackendURL string
+}
+
+// Cmd is the top-level `laevitas ask` command.
+var Cmd = &cobra.Command{
+	Use:   `ask "<question>"`,
+	Short: "Ask your Laevitas AI analyst a market question",
+	Long: `Send a natural-language question to your Laevitas AI assistant via the
+Laevitas backend and stream the verified response in your terminal.
+
+Authentication uses your Laevitas dashboard account login (LAEVITAS_ACCESS_TOKEN
+or ~/.config/laevitas/session.json with automatic refresh). API keys and internal
+service tokens are never used by this command.
+
+Use --follow-up to continue your most recent CLI conversation, or --session to
+target a specific conversation ID. Pass -o json for a structured envelope.`,
+	Example: `  laevitas ask "What is BTC 30d ATM IV vs realized vol on Deribit?"
+  laevitas ask "Break down the largest ETH block trades this week" --follow-up
+  laevitas ask "Where is BTC gamma flip right now?" -o json
+  laevitas ask "Compare Deribit and Binance perp carry" --agent <agent_id>`,
+	Args: cobra.MinimumNArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		question := strings.TrimSpace(strings.Join(args, " "))
+		if question == "" {
+			return &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeInvalidArgs,
+				Message:    "question must not be empty",
+				Suggestion: `laevitas ask "What is BTC perp funding right now?"`,
+			}
+		}
+
+		backendURL := resolveBackendURL(askFlags.BackendURL)
+		printer := cmdutil.MustPrinter()
+
+		res, err := Run(cmd.Context(), Options{
+			Question:   question,
+			AgentID:    askFlags.AgentID,
+			SessionID:  askFlags.SessionID,
+			FollowUp:   askFlags.FollowUp,
+			BackendURL: backendURL,
+			JSONOutput: printer.Format == output.FormatJSON,
+			Out:        cmd.OutOrStdout(),
+			ErrOut:     cmd.ErrOrStderr(),
+		})
+		if err != nil {
+			return err
+		}
+
+		if printer.Format == output.FormatJSON {
+			return writeAskJSON(cmd.OutOrStdout(), res)
+		}
+		return nil
+	},
+}
+
+func init() {
+	Cmd.Flags().StringVar(&askFlags.AgentID, "agent", "", "Assistant agent ID to use (defaults to your default agent)")
+	Cmd.Flags().StringVar(&askFlags.SessionID, "session", "", "Existing conversation session ID to continue")
+	Cmd.Flags().BoolVar(&askFlags.FollowUp, "follow-up", false, "Continue the most recent CLI session")
+	Cmd.Flags().StringVar(&askFlags.BackendURL, "backend-url", "", "Override backend URL (default https://be.laevitas.ch or LAEVITAS_BACKEND_URL)")
+}
+
+func resolveBackendURL(flagVal string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("LAEVITAS_BACKEND_URL")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return DefaultBackendURL
+}
+
+// Run executes the `laevitas ask` workflow end-to-end.
+func Run(ctx context.Context, opts Options) (*AskResult, error) {
+	if strings.TrimSpace(opts.Question) == "" {
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeInvalidArgs,
+			Message:    "question must not be empty",
+			Suggestion: `laevitas ask "What is BTC perp funding right now?"`,
+		}
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.ErrOut == nil {
+		opts.ErrOut = os.Stderr
+	}
+	backendURL := resolveBackendURL(opts.BackendURL)
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			// Long timeout to accommodate streaming assistant responses.
+			Timeout: 5 * time.Minute,
+		}
+	}
+
+	auth, err := loadUserAuth(ctx, httpClient, backendURL)
+	if err != nil {
+		return nil, err
+	}
+
+	c := &askClient{
+		backendURL: backendURL,
+		httpClient: httpClient,
+		auth:       auth,
+	}
+
+	sessionID := strings.TrimSpace(opts.SessionID)
+	agentID := strings.TrimSpace(opts.AgentID)
+
+	// 1. Follow-up session resolution
+	if sessionID == "" && opts.FollowUp {
+		if st, ok := loadAskState(backendURL); ok && st.LastSessionID != "" {
+			if agentID == "" || st.AgentID == "" || st.AgentID == agentID {
+				sessionID = st.LastSessionID
+				if agentID == "" {
+					agentID = st.AgentID
+				}
+			}
+		}
+		if sessionID == "" {
+			if latestID, latestAgent, err := c.fetchLatestSession(ctx); err == nil && latestID != "" {
+				sessionID = latestID
+				if agentID == "" {
+					agentID = latestAgent
+				}
+			}
+		}
+	}
+
+	// 2. Create a new session if none resolved
+	if sessionID == "" {
+		if agentID == "" {
+			resolvedAgent, err := c.resolveDefaultAgent(ctx)
+			if err != nil {
+				return nil, err
+			}
+			agentID = resolvedAgent
+		}
+		createdID, err := c.createSession(ctx, agentID)
+		if err != nil {
+			return nil, err
+		}
+		sessionID = createdID
+	}
+
+	saveAskState(askLocalState{
+		LastSessionID: sessionID,
+		AgentID:       agentID,
+		BackendURL:    backendURL,
+		UpdatedAt:     time.Now().UTC(),
+	})
+
+	// 3. Send message and stream SSE events
+	res, err := c.sendMessageAndStream(ctx, sessionID, agentID, opts.Question, opts.JSONOutput, opts.Out, opts.ErrOut)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// ─── Auth (user login only — never API key or internal token) ───────────────
+
+type userAuth struct {
+	accessToken  string
+	refreshToken string
+	fromEnv      bool
+	refreshed    bool
+}
+
+func loadUserAuth(ctx context.Context, httpClient *http.Client, backendURL string) (*userAuth, error) {
+	if tok := strings.TrimSpace(os.Getenv("LAEVITAS_ACCESS_TOKEN")); tok != "" {
+		return &userAuth{accessToken: tok, fromEnv: true}, nil
+	}
+	if browser.Enabled {
+		return nil, askAuthRequiredError("Dashboard login session is unavailable in browser mode.")
+	}
+
+	sess, err := readStoredSession()
+	if err != nil {
+		return nil, askAuthRequiredError("No Laevitas dashboard login session found.")
+	}
+
+	needsRefresh := sess.AccessToken == "" || (!sess.ExpiresAt.IsZero() && time.Until(sess.ExpiresAt) <= 30*time.Second)
+	if needsRefresh {
+		if sess.RefreshToken == "" {
+			return nil, askAuthRequiredError("Stored Laevitas session expired and has no refresh token.")
+		}
+		updated, err := refreshSession(ctx, httpClient, backendURL, sess.RefreshToken)
+		if err != nil {
+			return nil, askAuthRequiredError(fmt.Sprintf("Failed to refresh Laevitas session: %s", err))
+		}
+		return &userAuth{
+			accessToken:  updated.AccessToken,
+			refreshToken: updated.RefreshToken,
+			refreshed:    true,
+		}, nil
+	}
+
+	return &userAuth{
+		accessToken:  sess.AccessToken,
+		refreshToken: sess.RefreshToken,
+	}, nil
+}
+
+func askAuthRequiredError(msg string) *cmdutil.CLIError {
+	return &cmdutil.CLIError{
+		CodeStr:    cmdutil.ErrCodeAskAuthRequired,
+		StatusCode: http.StatusUnauthorized,
+		Message:    msg,
+		Suggestion: "Sign in to your Laevitas account and set LAEVITAS_ACCESS_TOKEN=<token> or store your session in ~/.config/laevitas/session.json.",
+	}
+}
+
+func readStoredSession() (*storedSession, error) {
+	dir, err := config.Dir()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, sessionFileName))
+	if err != nil {
+		return nil, err
+	}
+	var flexible struct {
+		AccessToken       string `json:"access_token"`
+		AccessTokenCamel  string `json:"accessToken"`
+		RefreshToken      string `json:"refresh_token"`
+		RefreshTokenCamel string `json:"refreshToken"`
+		ExpiresAt         string `json:"expires_at"`
+		ExpiresAtCamel    string `json:"expiresAt"`
+	}
+	if err := json.Unmarshal(raw, &flexible); err != nil {
+		return nil, err
+	}
+	s := &storedSession{
+		AccessToken:  firstNonEmpty(flexible.AccessToken, flexible.AccessTokenCamel),
+		RefreshToken: firstNonEmpty(flexible.RefreshToken, flexible.RefreshTokenCamel),
+	}
+	if expStr := firstNonEmpty(flexible.ExpiresAt, flexible.ExpiresAtCamel); expStr != "" {
+		if t, parseErr := time.Parse(time.RFC3339Nano, expStr); parseErr == nil {
+			s.ExpiresAt = t
+		} else if t, parseErr := time.Parse(time.RFC3339, expStr); parseErr == nil {
+			s.ExpiresAt = t
+		}
+	}
+	if s.AccessToken == "" && s.RefreshToken == "" {
+		return nil, fmt.Errorf("empty session")
+	}
+	return s, nil
+}
+
+func writeStoredSession(s *storedSession) error {
+	if browser.Enabled || s == nil {
+		return nil
+	}
+	dir, err := config.Dir()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return config.WritePrivateFile(filepath.Join(dir, sessionFileName), data)
+}
+
+func refreshSession(ctx context.Context, httpClient *http.Client, backendURL, refreshToken string) (*storedSession, error) {
+	payload, _ := json.Marshal(map[string]string{"refresh_token": refreshToken})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, backendURL+"/auth/refresh", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", fmt.Sprintf("laevitas-cli/%s (+https://github.com/laevitas/cli)", version.Version))
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		AccessToken       string `json:"access_token"`
+		AccessTokenCamel  string `json:"accessToken"`
+		RefreshToken      string `json:"refresh_token"`
+		RefreshTokenCamel string `json:"refreshToken"`
+		ExpiresAt         string `json:"expires_at"`
+		ExpiresAtCamel    string `json:"expiresAt"`
+		ExpiresIn         int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	tok := firstNonEmpty(parsed.AccessToken, parsed.AccessTokenCamel)
+	if tok == "" {
+		return nil, fmt.Errorf("missing access_token in refresh response")
+	}
+	newRefresh := firstNonEmpty(parsed.RefreshToken, parsed.RefreshTokenCamel, refreshToken)
+	updated := &storedSession{
+		AccessToken:  tok,
+		RefreshToken: newRefresh,
+	}
+	if expStr := firstNonEmpty(parsed.ExpiresAt, parsed.ExpiresAtCamel); expStr != "" {
+		if t, parseErr := time.Parse(time.RFC3339Nano, expStr); parseErr == nil {
+			updated.ExpiresAt = t
+		} else if t, parseErr := time.Parse(time.RFC3339, expStr); parseErr == nil {
+			updated.ExpiresAt = t
+		}
+	} else if parsed.ExpiresIn > 0 {
+		updated.ExpiresAt = time.Now().UTC().Add(time.Duration(parsed.ExpiresIn) * time.Second)
+	}
+	_ = writeStoredSession(updated)
+	return updated, nil
+}
+
+func loadAskState(backendURL string) (askLocalState, bool) {
+	if browser.Enabled {
+		return askLocalState{}, false
+	}
+	dir, err := config.Dir()
+	if err != nil {
+		return askLocalState{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, askStateFileName))
+	if err != nil {
+		return askLocalState{}, false
+	}
+	var st askLocalState
+	if err := json.Unmarshal(raw, &st); err != nil || st.LastSessionID == "" {
+		return askLocalState{}, false
+	}
+	if st.BackendURL != "" && !strings.EqualFold(strings.TrimRight(st.BackendURL, "/"), strings.TrimRight(backendURL, "/")) {
+		return askLocalState{}, false
+	}
+	return st, true
+}
+
+func saveAskState(st askLocalState) {
+	if browser.Enabled || st.LastSessionID == "" {
+		return
+	}
+	dir, err := config.Dir()
+	if err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = config.WritePrivateFile(filepath.Join(dir, askStateFileName), data)
+}
+
+// ─── Backend client ─────────────────────────────────────────────────────────
+
+type askClient struct {
+	backendURL string
+	httpClient *http.Client
+	auth       *userAuth
+}
+
+func (c *askClient) doRequest(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
+	var encoded []byte
+	if body != nil {
+		var err error
+		encoded, err = json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	makeReq := func(token string) (*http.Request, error) {
+		var reader io.Reader
+		if encoded != nil {
+			reader = bytes.NewReader(encoded)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.backendURL+path, reader)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", accept)
+		if encoded != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("User-Agent", fmt.Sprintf("laevitas-cli/%s (+https://github.com/laevitas/cli)", version.Version))
+		return req, nil
+	}
+
+	req, err := makeReq(c.auth.accessToken)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskStreamError,
+			Message:    fmt.Sprintf("Cannot reach Laevitas assistant backend at %s: %s", c.backendURL, err),
+			Suggestion: "Check network connectivity or override --backend-url / LAEVITAS_BACKEND_URL.",
+		}
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized && !c.auth.fromEnv && !c.auth.refreshed && c.auth.refreshToken != "" {
+		resp.Body.Close()
+		updated, refErr := refreshSession(ctx, c.httpClient, c.backendURL, c.auth.refreshToken)
+		if refErr != nil {
+			return nil, askAuthRequiredError("Session expired and automatic refresh failed.")
+		}
+		c.auth.accessToken = updated.AccessToken
+		c.auth.refreshToken = updated.RefreshToken
+		c.auth.refreshed = true
+
+		retryReq, err := makeReq(c.auth.accessToken)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = c.httpClient.Do(retryReq)
+		if err != nil {
+			return nil, &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskStreamError,
+				Message:    fmt.Sprintf("Retry request to %s failed: %s", c.backendURL, err),
+				Suggestion: "Check network connectivity and retry.",
+			}
+		}
+	}
+
+	return resp, nil
+}
+
+func (c *askClient) fetchLatestSession(ctx context.Context) (string, string, error) {
+	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/sessions?limit=1", nil, "application/json")
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		return "", "", mapHTTPError(resp.StatusCode, body)
+	}
+	type sessItem struct {
+		ID      string `json:"id"`
+		AgentID string `json:"agent_id"`
+	}
+	var direct []sessItem
+	if json.Unmarshal(body, &direct) == nil && len(direct) > 0 {
+		return direct[0].ID, direct[0].AgentID, nil
+	}
+	var wrapped struct {
+		Sessions []sessItem `json:"sessions"`
+		Data     []sessItem `json:"data"`
+	}
+	if json.Unmarshal(body, &wrapped) == nil {
+		if len(wrapped.Sessions) > 0 {
+			return wrapped.Sessions[0].ID, wrapped.Sessions[0].AgentID, nil
+		}
+		if len(wrapped.Data) > 0 {
+			return wrapped.Data[0].ID, wrapped.Data[0].AgentID, nil
+		}
+	}
+	return "", "", nil
+}
+
+func (c *askClient) resolveDefaultAgent(ctx context.Context) (string, error) {
+	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/agents", nil, "application/json")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		return "", mapHTTPError(resp.StatusCode, body)
+	}
+
+	type agentItem struct {
+		ID        string `json:"id"`
+		IsDefault bool   `json:"is_default"`
+		Default   bool   `json:"default"`
+	}
+	var list []agentItem
+	if json.Unmarshal(body, &list) != nil {
+		var wrapped struct {
+			Agents []agentItem `json:"agents"`
+			Data   []agentItem `json:"data"`
+		}
+		if json.Unmarshal(body, &wrapped) == nil {
+			if len(wrapped.Agents) > 0 {
+				list = wrapped.Agents
+			} else {
+				list = wrapped.Data
+			}
+		}
+	}
+	if len(list) == 0 {
+		return "", &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskStreamError,
+			Message:    "No assistant agents found for your account.",
+			Suggestion: "Create or initialize an assistant agent in https://app.laevitas.ch/workspace or pass --agent <id>.",
+		}
+	}
+	for _, a := range list {
+		if (a.IsDefault || a.Default) && a.ID != "" {
+			return a.ID, nil
+		}
+	}
+	return list[0].ID, nil
+}
+
+func (c *askClient) createSession(ctx context.Context, agentID string) (string, error) {
+	payload := map[string]any{"agent_id": agentID, "channel": "cli"}
+	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions", payload, "application/json")
+	if err != nil {
+		return "", err
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+
+	// Fallback for backends that have not yet upgraded to accept `channel` on session creation.
+	if resp.StatusCode == http.StatusBadRequest {
+		resp, err = c.doRequest(ctx, http.MethodPost, "/assistant/sessions", map[string]any{"agent_id": agentID}, "application/json")
+		if err != nil {
+			return "", err
+		}
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+	}
+
+	if resp.StatusCode >= 400 {
+		return "", mapHTTPError(resp.StatusCode, body)
+	}
+
+	var parsed struct {
+		ID        string `json:"id"`
+		SessionID string `json:"session_id"`
+		Data      *struct {
+			ID        string `json:"id"`
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", &cmdutil.CLIError{
+			CodeStr: cmdutil.ErrCodeAskStreamError,
+			Message: "Invalid response when creating assistant session.",
+		}
+	}
+	id := firstNonEmpty(parsed.ID, parsed.SessionID)
+	if id == "" && parsed.Data != nil {
+		id = firstNonEmpty(parsed.Data.ID, parsed.Data.SessionID)
+	}
+	if id == "" {
+		return "", &cmdutil.CLIError{
+			CodeStr: cmdutil.ErrCodeAskStreamError,
+			Message: "Assistant session creation returned no session ID.",
+		}
+	}
+	return id, nil
+}
+
+func (c *askClient) sendMessageAndStream(
+	ctx context.Context,
+	sessionID, agentID, question string,
+	jsonOutput bool,
+	out, errOut io.Writer,
+) (*AskResult, error) {
+	payload := map[string]any{
+		"text":            question,
+		"idempotency_key": newUUIDv4(),
+		"context": map[string]any{
+			"channel": "cli",
+		},
+	}
+
+	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions/"+sessionID+"/messages", payload, "text/event-stream, application/json")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, mapHTTPError(resp.StatusCode, body)
+	}
+
+	res := &AskResult{
+		SessionID:  sessionID,
+		AgentID:    agentID,
+		Steps:      []AskStep{},
+		PanelLinks: []string{},
+		Status:     "done",
+	}
+
+	// Handle direct JSON response gracefully if backend responded non-streaming.
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "application/json") && !strings.Contains(contentType, "text/event-stream") {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if readErr != nil {
+			return nil, &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: fmt.Sprintf("Reading response: %s", readErr)}
+		}
+		var direct struct {
+			RunID      string   `json:"run_id"`
+			Answer     string   `json:"answer"`
+			Text       string   `json:"text"`
+			Status     string   `json:"status"`
+			PanelLinks []string `json:"panel_links"`
+		}
+		if err := json.Unmarshal(body, &direct); err != nil {
+			return nil, &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: "Invalid JSON response from assistant."}
+		}
+		res.RunID = direct.RunID
+		res.Answer = SanitizeAnswerText(firstNonEmpty(direct.Answer, direct.Text))
+		if direct.Status != "" {
+			res.Status = direct.Status
+		}
+		for _, link := range direct.PanelLinks {
+			res.PanelLinks = appendUnique(res.PanelLinks, link)
+		}
+		if !jsonOutput && res.Answer != "" {
+			fmt.Fprintln(out, res.Answer)
+		}
+		return res, nil
+	}
+
+	// Parse SSE stream
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	var (
+		eventName   string
+		dataLines   []string
+		answerBuf   strings.Builder
+		stepByCall  = map[string]int{}
+		streamedAny bool
+	)
+
+	dispatch := func() error {
+		if len(dataLines) == 0 && eventName == "" {
+			return nil
+		}
+		rawData := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		ev := strings.TrimSpace(eventName)
+		eventName = ""
+		dataLines = nil
+
+		if rawData == "" || rawData == "[DONE]" {
+			return nil
+		}
+
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(rawData), &obj); err != nil {
+			return nil
+		}
+		if ev == "" {
+			ev = firstNonEmpty(strField(obj, "event"), strField(obj, "type"))
+		}
+
+		switch ev {
+		case "run.started":
+			if v := firstNonEmpty(strField(obj, "run_id"), strField(obj, "id")); v != "" {
+				res.RunID = v
+			}
+			if v := strField(obj, "agent_id"); v != "" {
+				res.AgentID = v
+			}
+			if v := strField(obj, "session_id"); v != "" {
+				res.SessionID = v
+			}
+
+		case "tool.started":
+			callID := strField(obj, "call_id")
+			rawName := strField(obj, "name")
+			rawLabel := strField(obj, "label")
+			rawDetail := strField(obj, "detail")
+			label, detail := SanitizeStep(rawName, rawLabel, rawDetail)
+			step := AskStep{
+				Label:  label,
+				Detail: detail,
+				Status: "running",
+			}
+			idx := len(res.Steps)
+			res.Steps = append(res.Steps, step)
+			if callID != "" {
+				stepByCall[callID] = idx
+			}
+			if !jsonOutput {
+				if detail != "" {
+					fmt.Fprintf(errOut, "· %s (%s)...\n", label, detail)
+				} else {
+					fmt.Fprintf(errOut, "· %s...\n", label)
+				}
+			}
+
+		case "tool.finished":
+			callID := strField(obj, "call_id")
+			status := firstNonEmpty(strField(obj, "status"), "completed")
+			if idx, ok := stepByCall[callID]; ok && callID != "" && idx < len(res.Steps) {
+				res.Steps[idx].Status = status
+			} else {
+				rawName := strField(obj, "name")
+				rawLabel := strField(obj, "label")
+				label, _ := SanitizeStep(rawName, rawLabel, "")
+				res.Steps = append(res.Steps, AskStep{Label: label, Status: status})
+			}
+
+		case "dashboard.ops":
+			for _, link := range extractPanelLinks(obj) {
+				res.PanelLinks = appendUnique(res.PanelLinks, link)
+			}
+
+		case "text.delta":
+			chunk := firstNonEmpty(strField(obj, "text"), strField(obj, "delta"), strField(obj, "content"))
+			if chunk != "" {
+				clean := SanitizeAnswerText(chunk)
+				answerBuf.WriteString(clean)
+				if !jsonOutput {
+					fmt.Fprint(out, clean)
+					streamedAny = true
+				}
+			}
+
+		case "run.finished":
+			if v := strField(obj, "run_id"); v != "" {
+				res.RunID = v
+			}
+			if v := strField(obj, "status"); v != "" {
+				res.Status = v
+			}
+			for _, link := range extractPanelLinks(obj) {
+				res.PanelLinks = appendUnique(res.PanelLinks, link)
+			}
+			if answerBuf.Len() == 0 {
+				if finalTxt := firstNonEmpty(strField(obj, "text"), strField(obj, "answer")); finalTxt != "" {
+					clean := SanitizeAnswerText(finalTxt)
+					answerBuf.WriteString(clean)
+					if !jsonOutput {
+						fmt.Fprint(out, clean)
+						streamedAny = true
+					}
+				}
+			}
+
+		case "error":
+			code := strField(obj, "code")
+			msg := firstNonEmpty(strField(obj, "message"), strField(obj, "error"), "Assistant stream returned an error.")
+			return mapStreamError(code, msg)
+		}
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if err := dispatch(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			// SSE heartbeat comment (e.g. ": ping")
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			continue
+		}
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskStreamError,
+			Message:    fmt.Sprintf("Assistant stream interrupted: %s", err),
+			Suggestion: "Retry with --session " + sessionID + " or --follow-up.",
+		}
+	}
+	if err := dispatch(); err != nil {
+		return nil, err
+	}
+
+	res.Answer = SanitizeAnswerText(answerBuf.String())
+
+	if !jsonOutput {
+		if streamedAny && !strings.HasSuffix(res.Answer, "\n") {
+			fmt.Fprintln(out)
+		}
+		if len(res.PanelLinks) > 0 {
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Links:")
+			for _, link := range res.PanelLinks {
+				fmt.Fprintf(out, "  - %s\n", link)
+			}
+		}
+	}
+
+	return res, nil
+}
+
+// ─── Sanitization (never leak private definition/ontology tool names or IDs) ─
+
+var privateIDPattern = regexp.MustCompile(`\b(?:metric|conflict):[A-Za-z0-9_.:/-]+\b`)
+var ontologyWordPattern = regexp.MustCompile(`(?i)\bontolog(?:y|ies|ical)\b`)
+
+// SanitizeStep maps any internal definition/schema lookup tool strictly to
+// "Checking definitions" with no detail, and ensures raw tool names or private
+// identifiers never leak into CLI output.
+func SanitizeStep(rawName, rawLabel, rawDetail string) (string, string) {
+	if isDefinitionStep(rawName, rawLabel, rawDetail) {
+		return "Checking definitions", ""
+	}
+	label := strings.TrimSpace(rawLabel)
+	if label == "" {
+		// Never expose raw tool names when a friendly label is missing.
+		label = "Working"
+	}
+	label = sanitizeText(label)
+	detail := sanitizeText(strings.TrimSpace(rawDetail))
+	return label, detail
+}
+
+// SanitizeAnswerText scrubs any accidental internal metric/conflict IDs from text.
+func SanitizeAnswerText(s string) string {
+	return sanitizeText(s)
+}
+
+func sanitizeText(s string) string {
+	if s == "" {
+		return s
+	}
+	s = privateIDPattern.ReplaceAllString(s, "")
+	s = ontologyWordPattern.ReplaceAllString(s, "definitions")
+	return s
+}
+
+func isDefinitionStep(parts ...string) bool {
+	for _, p := range parts {
+		low := strings.ToLower(strings.TrimSpace(p))
+		if low == "" {
+			continue
+		}
+		if strings.Contains(low, "ontology") ||
+			strings.Contains(low, "metric:") ||
+			strings.Contains(low, "conflict:") ||
+			low == "definitions" ||
+			low == "definition" ||
+			strings.Contains(low, "definition") ||
+			strings.Contains(low, "lookup_metric") ||
+			strings.Contains(low, "resolve_metric") ||
+			strings.Contains(low, "describe_metric") ||
+			strings.Contains(low, "search_metric") ||
+			strings.Contains(low, "metric_schema") {
+			return true
+		}
+	}
+	return false
+}
+
+// ─── Error mapping & JSON output ────────────────────────────────────────────
+
+func mapHTTPError(status int, body []byte) *cmdutil.CLIError {
+	var parsed struct {
+		Code    string `json:"code"`
+		Error   any    `json:"error"`
+		Message string `json:"message"`
+		Reason  string `json:"reason"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+
+	code := parsed.Code
+	msg := parsed.Message
+	if errMap, ok := parsed.Error.(map[string]any); ok {
+		if c := strField(errMap, "code"); c != "" {
+			code = c
+		}
+		if m := strField(errMap, "message"); m != "" {
+			msg = m
+		}
+	} else if errStr, ok := parsed.Error.(string); ok && msg == "" {
+		msg = errStr
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(string(body))
+	}
+	if len(msg) > 400 {
+		msg = msg[:400]
+	}
+
+	switch status {
+	case http.StatusUnauthorized:
+		if msg == "" {
+			msg = "Authentication required for `laevitas ask`."
+		}
+		return askAuthRequiredError(msg)
+
+	case http.StatusPaymentRequired:
+		combined := strings.ToLower(code + " " + parsed.Reason + " " + msg)
+		if strings.Contains(combined, "credit") || strings.Contains(combined, "quota") || strings.Contains(combined, "exhaust") || strings.Contains(combined, "balance") {
+			if msg == "" {
+				msg = "AI assistant credits exhausted."
+			}
+			return &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskCreditsExhausted,
+				StatusCode: status,
+				Message:    msg,
+				Suggestion: "Top up your AI credits in your Laevitas billing settings at https://app.laevitas.ch/billing.",
+			}
+		}
+		if msg == "" {
+			msg = "A paid Laevitas plan is required to use `laevitas ask`."
+		}
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskPlanRequired,
+			StatusCode: status,
+			Message:    msg,
+			Suggestion: "Upgrade your Laevitas subscription at https://app.laevitas.ch/billing to enable the AI assistant.",
+		}
+
+	default:
+		if msg == "" {
+			msg = fmt.Sprintf("Assistant backend returned HTTP %d.", status)
+		}
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskStreamError,
+			StatusCode: status,
+			Message:    msg,
+			Suggestion: "Retry shortly or run `laevitas doctor` to check connectivity.",
+		}
+	}
+}
+
+func mapStreamError(code, msg string) *cmdutil.CLIError {
+	combined := strings.ToLower(code + " " + msg)
+	switch {
+	case strings.Contains(combined, "unauth") || strings.Contains(combined, "token"):
+		return askAuthRequiredError(msg)
+	case strings.Contains(combined, "credit") || strings.Contains(combined, "quota") || strings.Contains(combined, "exhaust"):
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskCreditsExhausted,
+			StatusCode: http.StatusPaymentRequired,
+			Message:    msg,
+			Suggestion: "Top up your AI credits at https://app.laevitas.ch/billing.",
+		}
+	case strings.Contains(combined, "plan") || strings.Contains(combined, "subscription"):
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskPlanRequired,
+			StatusCode: http.StatusPaymentRequired,
+			Message:    msg,
+			Suggestion: "Upgrade your Laevitas plan at https://app.laevitas.ch/billing.",
+		}
+	default:
+		return &cmdutil.CLIError{
+			CodeStr: cmdutil.ErrCodeAskStreamError,
+			Message: msg,
+		}
+	}
+}
+
+func writeAskJSON(w io.Writer, res *AskResult) error {
+	if res.Steps == nil {
+		res.Steps = []AskStep{}
+	}
+	if res.PanelLinks == nil {
+		res.PanelLinks = []string{}
+	}
+	dataBytes, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	var raw bytes.Buffer
+	raw.WriteString(`{"success":true,"data":`)
+	raw.Write(dataBytes)
+	raw.WriteString(`,"meta":{"command":"laevitas ask","channel":"cli"}}`)
+
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, raw.Bytes(), "", "  "); err != nil {
+		indented.Reset()
+		indented.Write(raw.Bytes())
+	}
+	indented.WriteByte('\n')
+	_, err = w.Write(indented.Bytes())
+	return err
+}
+
+// ─── Small helpers ──────────────────────────────────────────────────────────
+
+func extractPanelLinks(obj map[string]any) []string {
+	var links []string
+	addStr := func(v any) {
+		if s, ok := v.(string); ok {
+			s = strings.TrimSpace(s)
+			if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "/") {
+				links = appendUnique(links, s)
+			}
+		}
+	}
+	for _, key := range []string{"url", "panel_url", "desk_url", "link", "href"} {
+		addStr(obj[key])
+	}
+	for _, listKey := range []string{"panel_links", "links"} {
+		if arr, ok := obj[listKey].([]any); ok {
+			for _, item := range arr {
+				addStr(item)
+				if m, ok := item.(map[string]any); ok {
+					addStr(m["url"])
+					addStr(m["href"])
+					addStr(m["link"])
+				}
+			}
+		}
+	}
+	if ops, ok := obj["ops"].([]any); ok {
+		for _, item := range ops {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, key := range []string{"url", "panel_url", "desk_url", "link", "href"} {
+				addStr(m[key])
+			}
+			if panel, ok := m["panel"].(map[string]any); ok {
+				for _, key := range []string{"url", "panel_url", "link", "href"} {
+					addStr(panel[key])
+				}
+			}
+		}
+	}
+	return links
+}
+
+func appendUnique(slice []string, item string) []string {
+	if item == "" {
+		return slice
+	}
+	for _, existing := range slice {
+		if existing == item {
+			return slice
+		}
+	}
+	return append(slice, item)
+}
+
+func strField(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func newUUIDv4() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}

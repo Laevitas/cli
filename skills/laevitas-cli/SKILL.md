@@ -11,17 +11,27 @@ This skill front-loads the few things that actually trip agents up. The detail l
 
 ## The five rules that prevent most failures
 
-1. **Always pass `-o json` for REST**, then read `.success` *before* `.data` or `.error`. The payload is enveloped: success is `{success:true, data, meta}`, failure is `{success:false, error}`. Reading `.data[0]` without checking `.success` silently yields `null` on an auth error. **Errors print to stdout** under `-o json`, so one jq pipeline handles both paths.
-   *Why:* the envelope is the contract. Branching on `.error.code` (stable) rather than `.error.message` (prose, may change) is what makes automation survive server updates.
+1. **Always pass `-o json` (or set `LAEVITAS_AGENT=1`) for REST**, then read `.success` *before* `.data` or `.error`. The payload is enveloped: success is `{success:true, data, meta}`, failure is `{success:false, error}`. Reading `.data[0]` without checking `.success` silently yields `null` on an error. **All errors (including invalid flags, unknown commands, and non-TTY refusals) print structured JSON to stdout** with stable `.error.code` and `.error.suggestion`, so one jq pipeline handles both paths.
+   *Why:* the envelope is the contract. Branching on `.error.code` (stable) rather than `.error.message` (prose, may change) is what makes automation survive server updates. Setting `LAEVITAS_AGENT=1` defaults output to JSON, enables `--verified-only` metric filtering, and suppresses decorative stderr output.
 
-2. **Never run the bare `laevitas` command.** With no subcommand it opens an interactive REPL (readline + history) that hangs forever waiting on stdin in a non-TTY context. Always invoke a subcommand directly: `laevitas <group> <subcommand> … -o json`.
+2. **Never run interactive commands in non-TTY scripts.** Bare `laevitas`, `config init`, `wallet init` (without `--generate`), and `watch` refuse non-TTY execution immediately with `INTERACTIVE_REQUIRED` and an exact non-interactive suggestion. Always invoke a subcommand directly: `laevitas <group> <subcommand> … -o json`.
 
-3. **Discover instrument names before fetching time-series.** Instrument identifiers are exchange-specific and the canonical form is whatever the catalog returns (`BTC-PERPETUAL` on Deribit, `BTCUSDT` on Binance, `BTC-27MAR26-70000-C` for an option). Don't invent them — list first: `laevitas <group> catalog …` or `laevitas instruments list …`.
+3. **Discover instrument names before fetching time-series.** Instrument identifiers are exchange-specific and the canonical form is whatever the catalog returns (`BTC-PERPETUAL` on Deribit, `BTCUSDT` on Binance, `BTC-27MAR26-70000-C` for an option). Don't invent them — list first: `laevitas <group> catalog …` or `laevitas instruments list …`. For single-instrument point-in-time reads (live mark, IV, Greeks, OI), pass `--instrument <name>` directly to `options snapshot`, `futures snapshot`, `perps snapshot`, or `spot snapshot`.
    *Why:* a guessed name returns `NOT_FOUND`; the catalog is the source of truth and also tells you which exchange lists what.
 
-4. **Snapshots are point-in-time; don't hand them time-series flags.** `snapshot` commands reject `-n`, `-p/--period`, `--start`, `--end`, `-r/--resolution`, `--cursor` with `unknown flag`. To trim a snapshot, filter downstream (`jq '.data[:3]'`). Time-series commands (`ohlcvt`, `oi`, `carry`, `trades`, `volume`, `volatility`, `orderbook`, …) take those flags and default to **newest-first** (`--sort-dir DESC`): `.data[0]` is "now", not the oldest row.
+4. **Snapshots are point-in-time; don't hand them time-series flags.** `snapshot` commands reject `-n`, `-p/--period`, `--start`, `--end`, `-r/--resolution`, `--cursor` with `UNKNOWN_FLAG`. To trim a snapshot, filter by `--instrument` or downstream (`jq '.data[:3]'`). Time-series commands (`ohlcvt`, `oi`, `carry`, `trades`, `volume`, `volatility`, `orderbook`, `gex history`, …) take those flags and default to **newest-first** (`--sort-dir DESC`): `.data[0]` is "now", not the oldest row.
 
-5. **REST and WS are different output contracts.** REST groups (`futures perps options spot predictions instruments analytics wallet`) emit the JSON envelope. `ws` and `dash` stream **NDJSON** — one `{channel, data}` object per line, no `.success` wrapper; parse line-by-line. `dash` is a TTY-only human dashboard — agents should never invoke it for data, use `ws` or REST instead.
+5. **REST and WS are different output contracts.** REST groups (`futures perps options spot predictions instruments analytics`) emit the JSON envelope. `ws` streams **NDJSON** — one `{channel, data}` object per line, no `.success` wrapper; parse line-by-line. `dash` is a TTY-only human dashboard — agents should never invoke it for data, use `ws` or REST instead.
+
+## Metric verification (`LAEVITAS_AGENT=1` / `--verified-only`)
+
+When an endpoint returns field-level verification status (`meta.verification`), the CLI exposes a clean `field -> bool` map:
+- With `--verified-only` or `LAEVITAS_AGENT=1`, unverified fields (`false`) are recursively stripped from `.data` and listed in `.meta.withheld_fields`. Never fabricate values for withheld fields.
+- Without `--verified-only` in human table mode, unverified columns are marked with `*` and listed in the table footer.
+
+## Natural-language analyst (`laevitas ask`)
+
+For interactive humans with a Laevitas dashboard account login (`LAEVITAS_ACCESS_TOKEN` or `~/.config/laevitas/session.json`), `laevitas ask "<question>"` sends questions to your Laevitas AI analyst via `https://be.laevitas.ch` (override with `--backend-url` or `LAEVITAS_BACKEND_URL`) with `--follow-up`, `--session`, `--agent`, and `-o json`. Autonomous data-fetching agents should stick to `laevitas commands --read-only` (which excludes `ask`).
 
 ## Wallet agent access
 
@@ -53,9 +63,13 @@ verified signed endpoint and stops at HTTP 402 without signing or paying.
 
 ```bash
 laevitas doctor                                         # verify auth + API + WS health before anything
+laevitas agent sample --offline                         # deterministic offline synthetic fixture (no network)
 laevitas futures snapshot --currency BTC -o json        # full BTC futures term structure (point-in-time)
 laevitas perps carry BTC-PERPETUAL -p 1h -n 1 -o json   # latest funding/carry reading
-laevitas options flow --currency BTC -o json            # large options trades
+laevitas options snapshot --instrument BTC-27MAR26-100000-C -o json  # single-option live mark, IV, Greeks, OI
+laevitas options trades-summary --currency BTC --group-by block_trade_id --block-only --sort-by notional -p 7d -n 10 -o json
+laevitas options gex latest --currency BTC -o json      # dealer GEX & gamma flip summary
+laevitas options gex strikes --currency BTC -o json     # call/put gamma walls by strike
 laevitas options vol-surface term-structure --currency BTC -o json   # ATM IV / skew per maturity
 laevitas instruments list --market-type perpetual --base-currency BTC -o json   # cross-venue discovery
 laevitas ws perpetuals trades binance:BTCUSDT           # live NDJSON trade stream (Ctrl-C to stop)
@@ -64,20 +78,21 @@ laevitas ws perpetuals trades binance:BTCUSDT           # live NDJSON trade stre
 Error-aware extraction — works on both success and failure because errors go to stdout:
 
 ```bash
-RESP=$(laevitas perps carry BTC-PERPETUAL -p 1h -o json)
+RESP=$(LAEVITAS_AGENT=1 laevitas perps carry BTC-PERPETUAL -p 1h)
 if [ "$(echo "$RESP" | jq -r '.success')" = "true" ]; then
   echo "$RESP" | jq '.data[0].funding_rate_close'
 else
-  echo "$RESP" | jq -r '.error.code'   # branch on the stable code, not the message
+  echo "$RESP" | jq -r '.error.code, .error.suggestion'   # branch on the stable code
 fi
 ```
 
 ## Self-discovery (prefer over crawling `--help`)
 
 ```bash
-laevitas commands -o json        # every command: path, args, flags, examples, requires_auth, streaming, output_modes
-laevitas commands --filter ws    # narrow the manifest by substring
-laevitas doctor -o json          # pass/warn/fail/skipped per check + environment block; never costs money
+laevitas commands --read-only -o json   # intent-mapped manifest of safe read-only commands
+laevitas commands -o json               # full command manifest (includes read_only, intent, answers)
+laevitas commands --filter gex          # narrow the manifest by substring
+laevitas doctor -o json                 # pass/warn/fail/skipped per check + environment block; never costs money
 ```
 
 `laevitas commands` defaults to JSON regardless of TTY — it exists to be parsed. Reach for it whenever you're unsure a command, flag, or instrument-format exists; it is cheaper and more reliable than guessing.

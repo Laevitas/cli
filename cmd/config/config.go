@@ -28,6 +28,9 @@ var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Interactive setup — configure your API key and defaults",
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := cmdutil.RequireTTY("laevitas config init", "Use non-interactive setup instead: `laevitas config set api_key <key>` or `export LAEVITAS_API_KEY=<key>`."); err != nil {
+			return err
+		}
 		reader := bufio.NewReader(os.Stdin)
 
 		fmt.Println("🔧 LAEVITAS CLI Setup")

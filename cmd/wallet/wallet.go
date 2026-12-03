@@ -114,6 +114,9 @@ holds no other state.`,
 			}
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"success": true, "data": map[string]any{"address": crypto.PubkeyToAddress(key.PublicKey).Hex(), "network": "eip155:8453", "auth": "credits"}, "meta": map[string]any{"command": "wallet init"}})
 		}
+		if err := cmdutil.RequireTTY("laevitas wallet init", "Use non-interactive setup instead: `laevitas wallet init --generate`, `laevitas wallet set-key 0x<hex>`, or `export LAEVITAS_WALLET_KEY=0x<hex>`."); err != nil {
+			return err
+		}
 		reader := bufio.NewReader(os.Stdin)
 
 		fmt.Println()

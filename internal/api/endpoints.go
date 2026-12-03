@@ -74,6 +74,17 @@ const (
 	VolSurfaceByTime   = "/api/v1/options/vol-surface/by-time"
 )
 
+// ─── Dealer GEX (under /options/gex/) ───────────────────────────────────
+
+const (
+	OptionsGEXCatalog       = "/api/v1/options/gex/catalog"
+	OptionsGEXLatest        = "/api/v1/options/gex/latest"
+	OptionsGEXHistory       = "/api/v1/options/gex/history"
+	OptionsGEXStrikes       = "/api/v1/options/gex/strikes"
+	OptionsGEXTermStructure = "/api/v1/options/gex/term-structure"
+	OptionsGEXProfile       = "/api/v1/options/gex/profile"
+)
+
 // ─── Predictions ────────────────────────────────────────────────────────
 
 const (

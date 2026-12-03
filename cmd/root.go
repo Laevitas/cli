@@ -11,6 +11,7 @@ import (
 
 	"github.com/laevitas/cli/cmd/agent"
 	"github.com/laevitas/cli/cmd/analytics"
+	"github.com/laevitas/cli/cmd/ask"
 	"github.com/laevitas/cli/cmd/config"
 	"github.com/laevitas/cli/cmd/futures"
 	"github.com/laevitas/cli/cmd/instruments"
@@ -29,6 +30,8 @@ import (
 var (
 	outputFormat  string
 	exchange      string
+	baseURL       string
+	verifiedOnly  bool
 	verbose       bool
 	noChart       bool
 	wide          bool
@@ -64,15 +67,28 @@ CLI install + docs:  https://cli.laevitas.ch
 REST API (Swagger):  https://apiv2.laevitas.ch/swagger
 WebSocket protocol:  https://apiv2.laevitas.ch/websocket/`,
 	Version: fmt.Sprintf("%s (commit: %s, built: %s)", version.Version, version.CommitSHA, version.BuildDate),
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		if !cmd.Flags().Changed("output") {
+			if envOut := strings.TrimSpace(os.Getenv("LAEVITAS_OUTPUT")); envOut != "" {
+				outputFormat = envOut
+			}
+		}
 		switch outputFormat {
 		case "auto", "json", "table", "csv":
 		default:
-			fmt.Fprintf(os.Stderr, "Invalid output format: %s (use: auto, json, table, csv)\n", outputFormat)
-			os.Exit(1)
+			return &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeInvalidOutputFormat,
+				Message:    fmt.Sprintf("invalid output format: %s (use: auto, json, table, csv)", outputFormat),
+				Suggestion: "Pass one of: -o auto, -o json, -o table, or -o csv.",
+			}
 		}
 		// Push globals into cmdutil so subcommands can access them.
+		cmdutil.OutputExplicit = cmd.Flags().Changed("output") || os.Getenv("LAEVITAS_OUTPUT") != ""
 		cmdutil.OutputFormat = outputFormat
+		if !cmdutil.OutputExplicit && cmdutil.AgentMode() && (cmdutil.OutputFormat == "" || cmdutil.OutputFormat == "auto") {
+			cmdutil.OutputFormat = "json"
+		}
+
 		// `cmdutil.Exchange` already carries the config-file default
 		// (loaded by cmdutil's config bootstrap). The user can override
 		// or clear it via --exchange / LAEVITAS_EXCHANGE; the
@@ -85,6 +101,16 @@ WebSocket protocol:  https://apiv2.laevitas.ch/websocket/`,
 			cmdutil.Exchange = exchange
 			cmdutil.ExchangeExplicit = true
 		}
+
+		cmdutil.BaseURL = baseURL
+		if cmd.Flags().Changed("verified-only") {
+			cmdutil.VerifiedOnly = verifiedOnly
+			cmdutil.VerifiedOnlyExplicit = true
+		} else {
+			cmdutil.VerifiedOnly = cmdutil.AgentMode()
+			cmdutil.VerifiedOnlyExplicit = false
+		}
+
 		cmdutil.Verbose = verbose
 		cmdutil.NoChart = noChart
 		// Width override: --wide takes precedence over --width
@@ -93,6 +119,7 @@ WebSocket protocol:  https://apiv2.laevitas.ch/websocket/`,
 		} else if widthOverride > 0 {
 			output.WidthOverride = widthOverride
 		}
+		return nil
 	},
 	SuggestionsMinimumDistance: 2,
 	SilenceUsage:               true,
@@ -117,13 +144,11 @@ var versionCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(agent.Cmd)
-	// Set Run here (not in the var declaration) to avoid an init cycle
+	rootCmd.AddCommand(ask.Cmd)
+	// Set RunE here (not in the var declaration) to avoid an init cycle
 	// between rootCmd and runInteractive, which references rootCmd.
-	rootCmd.Run = func(cmd *cobra.Command, args []string) {
-		if err := runInteractive(); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
-			os.Exit(1)
-		}
+	rootCmd.RunE = func(cmd *cobra.Command, args []string) error {
+		return runInteractive()
 	}
 
 	// Branded help template — banner + section headers in the brand
@@ -168,6 +193,8 @@ Twitter:    https://twitter.com/laevitas1` + reset + `
 
 	rootCmd.PersistentFlags().StringVarP(&outputFormat, "output", "o", internalConfig.DefaultOutput, "Output format: auto, json, table, csv")
 	rootCmd.PersistentFlags().StringVar(&exchange, "exchange", "", "Exchange filter/override (market-dependent).")
+	rootCmd.PersistentFlags().StringVar(&baseURL, "base-url", "", "Override API base URL (overrides LAEVITAS_BASE_URL / LAEVITAS_API_BASE_URL)")
+	rootCmd.PersistentFlags().BoolVar(&verifiedOnly, "verified-only", false, "Withhold unverified fields from output (default true when LAEVITAS_AGENT=1)")
 	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false, "Show full HTTP request/response for debugging")
 	rootCmd.PersistentFlags().BoolVar(&noChart, "no-chart", false, "Disable inline charts for time-series data")
 	rootCmd.PersistentFlags().BoolVar(&wide, "wide", false, "Disable column truncation (show all data)")
@@ -192,11 +219,73 @@ Twitter:    https://twitter.com/laevitas1` + reset + `
 }
 
 func Execute() error {
-	err := executeRootCommand(os.Args[1:])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "✗ %s\n", err)
+	args := os.Args[1:]
+	err := executeRootCommand(args)
+	if err != nil && !cmdutil.IsPrinted(err) {
+		cliErr := cmdutil.ClassifyCLIError(err, args)
+		if shouldEmitJSONError(args) {
+			cmdutil.PrintErrorEnvelope(output.NewPrinter("json"), cliErr)
+		} else {
+			fmt.Fprintf(os.Stderr, "✗ %s\n", cliErr.Error())
+			if cliErr.Suggestion != "" {
+				fmt.Fprintf(os.Stderr, "  Try: %s\n", cliErr.Suggestion)
+			}
+		}
 	}
 	return err
+}
+
+// shouldEmitJSONError decides whether top-level Cobra/CLI errors should be
+// emitted as a JSON error envelope on stdout — even when flag parsing failed
+// before PersistentPreRunE ran.
+func shouldEmitJSONError(args []string) bool {
+	if explicit, val := scanOutputFlag(args); explicit {
+		switch strings.ToLower(val) {
+		case "json":
+			return true
+		case "table", "csv":
+			return false
+		case "auto":
+			return cmdutil.AgentMode() || !term.IsTerminal(int(os.Stdout.Fd()))
+		default:
+			// Invalid -o value: emit JSON in agent mode or non-TTY.
+			return cmdutil.AgentMode() || !term.IsTerminal(int(os.Stdout.Fd()))
+		}
+	}
+	if cmdutil.AgentMode() {
+		return true
+	}
+	if envOut := strings.ToLower(strings.TrimSpace(os.Getenv("LAEVITAS_OUTPUT"))); envOut != "" {
+		switch envOut {
+		case "json":
+			return true
+		case "table", "csv":
+			return false
+		}
+	}
+	return output.Resolve(cmdutil.EffectiveOutputFormat()) == output.FormatJSON
+}
+
+func scanOutputFlag(args []string) (bool, string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "-o" || a == "--output" {
+			if i+1 < len(args) {
+				return true, args[i+1]
+			}
+			return true, ""
+		}
+		if strings.HasPrefix(a, "--output=") {
+			return true, strings.TrimPrefix(a, "--output=")
+		}
+		if strings.HasPrefix(a, "-o=") {
+			return true, strings.TrimPrefix(a, "-o=")
+		}
+	}
+	return false, ""
 }
 
 func executeRootCommand(args []string) error {

@@ -64,26 +64,29 @@ var catalogCmd = &cobra.Command{
 // ─── snapshot ───────────────────────────────────────────────────────────────
 
 var snapshotFlags struct {
-	Currency      string
-	QuoteCurrency string
-	Date          string
-	Resolution    string
+	Currency       string
+	InstrumentName string
+	QuoteCurrency  string
+	Date           string
+	Resolution     string
 }
 
 var snapshotCmd = &cobra.Command{
 	Use:   "snapshot",
-	Short: "Snapshot of all spot instruments at a single minute",
+	Short: "Snapshot of spot instruments (or a single instrument) at a single minute",
 	Example: `  laevitas spot snapshot --exchange binance --currency BTC
+  laevitas spot snapshot --exchange binance --instrument BTCUSDT
   laevitas spot snapshot --exchange coinbase --quote-currency USD
   laevitas spot snapshot --exchange binance --date 2026-04-25T12:00:00Z`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := &api.RequestParams{
-			Exchange:      spotExchange(),
-			Currency:      snapshotFlags.Currency,
-			QuoteCurrency: snapshotFlags.QuoteCurrency,
-			Date:          snapshotFlags.Date,
-			Resolution:    snapshotFlags.Resolution,
+			Exchange:       spotExchange(),
+			Currency:       snapshotFlags.Currency,
+			InstrumentName: snapshotFlags.InstrumentName,
+			QuoteCurrency:  snapshotFlags.QuoteCurrency,
+			Date:           snapshotFlags.Date,
+			Resolution:     snapshotFlags.Resolution,
 		}
 		cmdutil.RunAndPrint(client, api.SpotSnapshot, params)
 	},
@@ -313,6 +316,7 @@ func init() {
 	catalogCmd.Flags().StringVar(&catalogFlags.QuoteCurrency, "quote-currency", "", "Quote currency filter (USDT, USDC, USD)")
 
 	snapshotCmd.Flags().StringVar(&snapshotFlags.Currency, "currency", "", "Filter by base currency (BTC, ETH)")
+	snapshotCmd.Flags().StringVar(&snapshotFlags.InstrumentName, "instrument", "", "Filter to a single spot instrument (e.g. BTCUSDT, BTC-USD)")
 	snapshotCmd.Flags().StringVar(&snapshotFlags.QuoteCurrency, "quote-currency", "", "Filter by quote currency (USDT, USDC, USD)")
 	snapshotCmd.Flags().StringVar(&snapshotFlags.Date, "date", "", "Snapshot datetime (ISO 8601, defaults to now)")
 	snapshotCmd.Flags().StringVarP(&snapshotFlags.Resolution, "resolution", "r", "", "Time resolution: 1m, 5m, 15m, 1h, 4h, 1d")

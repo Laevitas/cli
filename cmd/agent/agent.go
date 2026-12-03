@@ -7,7 +7,7 @@ import (
 	"os"
 
 	"github.com/laevitas/cli/internal/agentclient"
-	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/cmdutil"
 	"github.com/spf13/cobra"
 )
 
@@ -17,7 +17,7 @@ Quote first, then pay with an explicit --max-usdc limit. JSON output is suitable
 API keys require an active Agent Enterprise plan. Use agent mcp as a local MCP connection.`}
 
 func client() (*agentclient.Client, error) {
-	cfg, err := config.Load()
+	cfg, err := cmdutil.LoadConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +38,7 @@ func run(fn func(context.Context, *agentclient.Client, []string) (map[string]any
 }
 func commandError(cmd *cobra.Command, err error) error {
 	_ = json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"success": false, "error": map[string]any{"code": "AGENT_REQUEST_FAILED", "message": err.Error()}, "meta": map[string]any{"command": cmd.CommandPath()}})
-	return err
+	return cmdutil.MarkPrinted(err)
 }
 func init() {
 	reads := []struct {
@@ -46,7 +46,6 @@ func init() {
 		call              func(context.Context, *agentclient.Client) (map[string]any, error)
 	}{
 		{"catalog", "Discover agent products and current prices", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Catalog(ctx) }},
-		{"sample", "Fetch free synthetic data", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Sample(ctx) }},
 		{"login", "Sign in with the configured Base wallet; no payment", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Login(ctx) }},
 		{"account", "Inspect your wallet identity and paid entitlement", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Account(ctx) }},
 		{"claim", "Claim free starter credits after verifying your wallet (once per wallet)", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Claim(ctx) }},
@@ -58,6 +57,30 @@ func init() {
 			return read.call(ctx, c)
 		})})
 	}
+	var offlineSample bool
+	sampleCmd := &cobra.Command{
+		Use:   "sample",
+		Short: "Fetch free synthetic data (supports --offline embedded sample)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if offlineSample {
+				data := agentclient.OfflineSample()
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"success": true, "data": data, "meta": map[string]any{"command": cmd.CommandPath()}})
+			}
+			c, err := client()
+			if err != nil {
+				data := agentclient.OfflineSample()
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"success": true, "data": data, "meta": map[string]any{"command": cmd.CommandPath(), "offline_fallback": true}})
+			}
+			data, err := c.SampleWithFallback(cmd.Context(), false)
+			if err != nil {
+				return commandError(cmd, err)
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"success": true, "data": data, "meta": map[string]any{"command": cmd.CommandPath()}})
+		},
+	}
+	sampleCmd.Flags().BoolVar(&offlineSample, "offline", false, "Return deterministic embedded sample data without making a network request")
+	Cmd.AddCommand(sampleCmd)
 	var before string
 	usage := &cobra.Command{Use: "usage", Short: "Read credit purchases, usage and refunds", Args: cobra.NoArgs, RunE: run(func(ctx context.Context, c *agentclient.Client, _ []string) (map[string]any, error) {
 		return c.Usage(ctx, before)

@@ -74,6 +74,10 @@ type Printer struct {
 	// table result. JSON/CSV ignore this so machine-readable output
 	// stays stable.
 	EmptyContext *EmptyContext
+
+	// UnverifiedFields names columns whose values are marked unverified in
+	// response metadata (used in human table mode when --verified-only is off).
+	UnverifiedFields map[string]bool
 }
 
 // NewPrinter creates a printer for the given format string.
@@ -259,10 +263,16 @@ func (p *Printer) printTable(data interface{}) error {
 		}
 	}
 
-	// Format headers for display
+	// Format headers for display, marking unverified columns with "*" in human table mode.
 	displayHeaders := make([]string, numCols)
+	var markedUnverified []string
 	for i, h := range headers {
-		displayHeaders[i] = strings.ToUpper(h)
+		label := strings.ToUpper(h)
+		if p.UnverifiedFields != nil && (p.UnverifiedFields[h] || p.UnverifiedFields[strings.ToLower(h)]) {
+			label += "*"
+			markedUnverified = append(markedUnverified, h)
+		}
+		displayHeaders[i] = label
 	}
 
 	// Calculate column widths from formatted data
@@ -344,6 +354,10 @@ func (p *Printer) printTable(data interface{}) error {
 		fmtr := message.NewPrinter(language.English)
 		footer := fmtr.Sprintf("%d records", shown)
 		fmt.Fprintln(p.Writer, footerStyle.Render(footer))
+	}
+	if len(markedUnverified) > 0 {
+		note := fmt.Sprintf("* Unverified fields: %s (pass --verified-only to withhold)", strings.Join(markedUnverified, ", "))
+		fmt.Fprintln(p.Writer, footerStyle.Render(note))
 	}
 
 	return nil

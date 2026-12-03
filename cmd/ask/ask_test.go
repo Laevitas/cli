@@ -1,0 +1,280 @@
+package ask
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/laevitas/cli/internal/cmdutil"
+)
+
+func TestAskSSEStreamingSanitizationPanelLinksAndJSONEnvelope(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-dashboard-jwt")
+	t.Setenv("LAEVITAS_API_KEY", "must-not-be-used")
+	t.Setenv("LAEVITAS_INTERNAL_TOKEN", "must-not-be-used-internal")
+
+	sessionCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer user-dashboard-jwt" {
+			t.Errorf("unexpected Authorization header: %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("apiKey") != "" || r.Header.Get("X-Internal-Service") != "" {
+			t.Errorf("ask must never send apiKey or X-Internal-Service headers")
+		}
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/assistant/agents":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"agents":[{"id":"agent-1","is_default":true}]}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/assistant/sessions":
+			sessionCalls++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if sessionCalls == 1 && body["channel"] == "cli" {
+				// Simulate older backend before channel field was added -> must retry without channel.
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"unknown field channel"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"sess-abc123","agent_id":"agent-1"}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/assistant/sessions/sess-abc123/messages":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			events := []string{
+				": ping\n\n",
+				"event: run.started\ndata: {\"run_id\":\"run-99\",\"agent_id\":\"agent-1\"}\n\n",
+				"event: tool.started\ndata: {\"call_id\":\"c1\",\"name\":\"ontology_lookup\",\"label\":\"Reading metric:options.gex from ontology\",\"detail\":\"conflict:gex_v1\"}\n\n",
+				"event: tool.finished\ndata: {\"call_id\":\"c1\",\"name\":\"ontology_lookup\",\"status\":\"completed\"}\n\n",
+				"event: tool.started\ndata: {\"call_id\":\"c2\",\"name\":\"gex_tool\",\"label\":\"Fetching dealer GEX\",\"detail\":\"BTC · deribit\"}\n\n",
+				"event: tool.finished\ndata: {\"call_id\":\"c2\",\"name\":\"gex_tool\",\"status\":\"completed\"}\n\n",
+				"event: dashboard.ops\ndata: {\"dashboard_id\":\"dash-1\",\"ops\":[{\"op\":\"add\",\"panel_url\":\"https://app.laevitas.ch/workspace/dash-1?panel=p1\"}]}\n\n",
+				"event: text.delta\ndata: {\"text\":\"BTC gamma flip is at $94,000 \"}\n\n",
+				"event: text.delta\ndata: {\"text\":\"with net positive dealer GEX.\"}\n\n",
+				"event: run.finished\ndata: {\"run_id\":\"run-99\",\"status\":\"done\"}\n\n",
+			}
+			for _, ev := range events {
+				_, _ = fmt.Fprint(w, ev)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	res, err := Run(context.Background(), Options{
+		Question:   "Where is BTC gamma flip?",
+		BackendURL: server.URL,
+		JSONOutput: true,
+		Out:        &stdout,
+		ErrOut:     &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if sessionCalls != 2 {
+		t.Fatalf("expected 2 session creation attempts (400 fallback), got %d", sessionCalls)
+	}
+	if res.SessionID != "sess-abc123" || res.RunID != "run-99" || res.AgentID != "agent-1" || res.Status != "done" {
+		t.Fatalf("unexpected AskResult metadata: %+v", res)
+	}
+	if !strings.Contains(res.Answer, "BTC gamma flip is at $94,000") {
+		t.Fatalf("unexpected answer: %q", res.Answer)
+	}
+	if len(res.Steps) != 2 {
+		t.Fatalf("expected 2 steps, got %+v", res.Steps)
+	}
+	if res.Steps[0].Label != "Checking definitions" || res.Steps[0].Detail != "" {
+		t.Fatalf("ontology step not sanitized strictly to Checking definitions: %+v", res.Steps[0])
+	}
+	if res.Steps[1].Label != "Fetching dealer GEX" || res.Steps[1].Status != "completed" {
+		t.Fatalf("unexpected second step: %+v", res.Steps[1])
+	}
+	if len(res.PanelLinks) != 1 || res.PanelLinks[0] != "https://app.laevitas.ch/workspace/dash-1?panel=p1" {
+		t.Fatalf("unexpected panel links: %+v", res.PanelLinks)
+	}
+
+	var envBuf bytes.Buffer
+	if err := writeAskJSON(&envBuf, res); err != nil {
+		t.Fatalf("writeAskJSON failed: %v", err)
+	}
+	envStr := envBuf.String()
+	for _, forbidden := range []string{"ontology", "metric:", "conflict:"} {
+		if strings.Contains(strings.ToLower(envStr), forbidden) {
+			t.Fatalf("JSON envelope leaked %q:\n%s", forbidden, envStr)
+		}
+	}
+
+	var env struct {
+		Success bool      `json:"success"`
+		Data    AskResult `json:"data"`
+		Meta    struct {
+			Command string `json:"command"`
+			Channel string `json:"channel"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(envBuf.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if !env.Success || env.Data.SessionID != "sess-abc123" || env.Meta.Channel != "cli" {
+		t.Fatalf("unexpected JSON envelope: %+v", env)
+	}
+}
+
+func TestAskFollowUpReusesSavedSession(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+
+	var hitPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPath = r.URL.Path
+		if r.Method == http.MethodPost && r.URL.Path == "/assistant/sessions/sess-prev/messages" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.started\ndata: {\"run_id\":\"run-2\"}\n\nevent: text.delta\ndata: {\"text\":\"Follow-up answer\"}\n\nevent: run.finished\ndata: {\"run_id\":\"run-2\",\"status\":\"done\"}\n\n")
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	saveAskState(askLocalState{
+		LastSessionID: "sess-prev",
+		AgentID:       "agent-1",
+		BackendURL:    server.URL,
+		UpdatedAt:     time.Now().UTC(),
+	})
+
+	var stdout, stderr bytes.Buffer
+	res, err := Run(context.Background(), Options{
+		Question:   "And for ETH?",
+		FollowUp:   true,
+		BackendURL: server.URL,
+		JSONOutput: false,
+		Out:        &stdout,
+		ErrOut:     &stderr,
+	})
+	if err != nil {
+		t.Fatalf("follow-up Run failed: %v", err)
+	}
+	if hitPath != "/assistant/sessions/sess-prev/messages" {
+		t.Fatalf("hitPath = %q, want saved session", hitPath)
+	}
+	if res.Answer != "Follow-up answer" || !strings.Contains(stdout.String(), "Follow-up answer") {
+		t.Fatalf("unexpected streamed answer: res=%q stdout=%q", res.Answer, stdout.String())
+	}
+}
+
+func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
+	t.Run("missing login returns ASK_AUTH_REQUIRED", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+		t.Setenv("LAEVITAS_API_KEY", "api-key-should-not-auth-ask")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "internal-should-not-auth-ask")
+
+		_, err := Run(context.Background(), Options{Question: "hello", BackendURL: "http://127.0.0.1:1"})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired {
+			t.Fatalf("expected ASK_AUTH_REQUIRED, got %v", err)
+		}
+	})
+
+	t.Run("402 plan vs credits exhaustion", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			body     string
+			wantCode string
+		}{
+			{"plan required", `{"code":"plan_required","message":"Upgrade to Premium"}`, cmdutil.ErrCodeAskPlanRequired},
+			{"credits exhausted", `{"code":"credits_exhausted","message":"Insufficient AI credits"}`, cmdutil.ErrCodeAskCreditsExhausted},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+				t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusPaymentRequired)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer server.Close()
+
+				_, err := Run(context.Background(), Options{
+					Question:   "hello",
+					SessionID:  "sess-1",
+					BackendURL: server.URL,
+				})
+				var cliErr *cmdutil.CLIError
+				if !errors.As(err, &cliErr) || cliErr.Code() != tc.wantCode {
+					t.Fatalf("got err=%v, want code %s", err, tc.wantCode)
+				}
+			})
+		}
+	})
+
+	t.Run("expired session refreshes automatically via POST /auth/refresh", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		t.Setenv("LAEVITAS_CONFIG_DIR", cfgDir)
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+
+		expired, _ := json.Marshal(storedSession{
+			AccessToken:  "old-access-token",
+			RefreshToken: "valid-refresh-token",
+			ExpiresAt:    time.Now().UTC().Add(-5 * time.Minute),
+		})
+		if err := os.WriteFile(filepath.Join(cfgDir, sessionFileName), expired, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		refreshed := false
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/auth/refresh" {
+				refreshed = true
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"fresh-access-token","refresh_token":"fresh-refresh","expires_in":3600}`))
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer fresh-access-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r1\",\"status\":\"done\",\"text\":\"Refreshed OK\"}\n\n")
+		}))
+		defer server.Close()
+
+		var out bytes.Buffer
+		res, err := Run(context.Background(), Options{
+			Question:   "ping",
+			SessionID:  "sess-refresh",
+			BackendURL: server.URL,
+			JSONOutput: true,
+			Out:        &out,
+		})
+		if err != nil {
+			t.Fatalf("expected refresh + success, got %v", err)
+		}
+		if !refreshed || res.Answer != "Refreshed OK" {
+			t.Fatalf("refreshed=%v answer=%q", refreshed, res.Answer)
+		}
+	})
+}

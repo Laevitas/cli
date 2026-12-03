@@ -59,21 +59,24 @@ var catalogCmd = &cobra.Command{
 // ─── snapshot ───────────────────────────────────────────────────────────────
 
 var snapshotFlags struct {
-	Currency string
-	Date     string
+	Currency       string
+	InstrumentName string
+	Date           string
 }
 
 var snapshotCmd = &cobra.Command{
 	Use:   "snapshot",
-	Short: "Full market snapshot of ALL dated futures at a point in time",
+	Short: "Full market snapshot of dated futures (or a single instrument) at a point in time",
 	Example: `  laevitas futures snapshot --currency BTC
+  laevitas futures snapshot --instrument {{FUT}}
   laevitas futures snapshot --currency ETH --date 2025-02-01T12:00:00Z`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := &api.RequestParams{
-			Exchange: cmdutil.Exchange,
-			Currency: snapshotFlags.Currency,
-			Date:     snapshotFlags.Date,
+			Exchange:       cmdutil.Exchange,
+			Currency:       snapshotFlags.Currency,
+			InstrumentName: snapshotFlags.InstrumentName,
+			Date:           snapshotFlags.Date,
 		}
 		cmdutil.RunAndPrint(client, api.FuturesSnapshot, params)
 	},
@@ -459,6 +462,7 @@ func init() {
 	catalogCmd.Flags().StringVar(&catalogFlags.Maturity, "maturity", "", "Filter by maturity (e.g. "+cmdutil.ExampleMaturity()+")")
 
 	snapshotCmd.Flags().StringVar(&snapshotFlags.Currency, "currency", "", "Filter by currency (BTC, ETH)")
+	snapshotCmd.Flags().StringVar(&snapshotFlags.InstrumentName, "instrument", "", "Filter to a single futures instrument (e.g. "+cmdutil.ExampleFuturesInstrument("BTC")+")")
 	snapshotCmd.Flags().StringVar(&snapshotFlags.Date, "date", "", "Snapshot datetime (ISO 8601)")
 
 	cmdutil.AddCommonFlags(ohlcvCmd, &ohlcvFlags)

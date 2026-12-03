@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -24,8 +25,9 @@ import (
 // ─── Global state (set by root command) ─────────────────────────────────────
 
 var (
-	OutputFormat string
-	Exchange     string
+	OutputFormat   string
+	OutputExplicit bool
+	Exchange       string
 	// ExchangeExplicit is true when the user explicitly passed --exchange
 	// (or LAEVITAS_EXCHANGE). When false, Exchange holds the config
 	// default (e.g. "deribit") that the user never asked for —
@@ -34,8 +36,13 @@ var (
 	// Concrete-instrument commands (snapshot, ohlcvt, etc.) still need
 	// some exchange so they fall back to the default unconditionally.
 	ExchangeExplicit bool
-	Verbose          bool
-	NoChart          bool
+	BaseURL          string
+	VerifiedOnly     bool
+	// VerifiedOnlyExplicit is true when the caller explicitly passed
+	// --verified-only on the command line (including --verified-only=false).
+	VerifiedOnlyExplicit bool
+	Verbose              bool
+	NoChart              bool
 
 	// InteractiveMode is true when running inside the REPL.
 	// Commands should avoid os.Exit and return errors instead.
@@ -47,6 +54,67 @@ var (
 	// SpinnerInstance is the active spinner during REPL command execution.
 	SpinnerInstance *spinner.Spinner
 )
+
+// AgentMode returns true when LAEVITAS_AGENT is set to "1" or "true".
+// In agent mode, verified-only filtering defaults to true and output defaults
+// to JSON unless explicitly overridden.
+func AgentMode() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("LAEVITAS_AGENT")))
+	return v == "1" || v == "true"
+}
+
+// EffectiveVerifiedOnly returns whether unverified fields should be withheld
+// from output for the current invocation.
+func EffectiveVerifiedOnly() bool {
+	if VerifiedOnlyExplicit {
+		return VerifiedOnly
+	}
+	return VerifiedOnly || AgentMode()
+}
+
+// EffectiveOutputFormat resolves the effective output format string taking
+// LAEVITAS_AGENT into account when the caller did not explicitly set -o / LAEVITAS_OUTPUT.
+func EffectiveOutputFormat() string {
+	f := OutputFormat
+	if f == "" {
+		f = config.DefaultOutput
+	}
+	if (f == "auto") && !OutputExplicit && AgentMode() {
+		return "json"
+	}
+	return f
+}
+
+// LoadConfig loads configuration from disk and environment, then applies the
+// global --base-url flag override if set.
+func LoadConfig() (*config.Config, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	if BaseURL != "" {
+		cfg.BaseURL = BaseURL
+	}
+	return cfg, nil
+}
+
+// IsInteractiveTTY reports whether both stdin and stdout are attached to a TTY.
+func IsInteractiveTTY() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+// RequireTTY returns an INTERACTIVE_REQUIRED CLIError when running in agent mode
+// or when stdin/stdout is not a TTY.
+func RequireTTY(command, suggestion string) error {
+	if AgentMode() || !IsInteractiveTTY() {
+		return &CLIError{
+			CodeStr:    ErrCodeInteractiveRequired,
+			Message:    fmt.Sprintf("%s requires an interactive terminal (TTY)", command),
+			Suggestion: suggestion,
+		}
+	}
+	return nil
+}
 
 // ─── Common flags for time-series commands ──────────────────────────────────
 
@@ -252,9 +320,9 @@ func (f *CommonFlags) ToParams() *api.RequestParams {
 // In interactive mode, it reuses the shared persistent client.
 // If no API key is configured, it runs a friendly onboarding prompt.
 func MustClient() (*api.Client, *config.Config) {
-	cfg, err := config.Load()
+	cfg, err := LoadConfig()
 	if err != nil {
-		output.Errorf("Loading config: %s", err)
+		PrintErrorEnvelope(MustPrinter(), err)
 		if !InteractiveMode {
 			os.Exit(1)
 		}
@@ -270,8 +338,8 @@ func MustClient() (*api.Client, *config.Config) {
 		}
 	}
 
-	// Require either an API key or a wallet key for authentication
-	if cfg.APIKey == "" && cfg.WalletKey == "" && cfg.BrowserCreditToken == "" {
+	// Require an API key, wallet key, browser credit token, or internal service token.
+	if cfg.APIKey == "" && cfg.WalletKey == "" && cfg.BrowserCreditToken == "" && cfg.InternalToken == "" {
 		if browser.Enabled {
 			output.Errorf("Connect your browser wallet with agent login before requesting live data. Catalog and sample remain free.")
 			os.Exit(1)
@@ -311,7 +379,16 @@ func MustClient() (*api.Client, *config.Config) {
 // this guard the prompt's bufio.NewReader hits EOF on the first read and the
 // agent sees a confusing "Reading input: EOF" with no clue how to recover.
 func promptOnboarding(cfg *config.Config) bool {
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
+	if AgentMode() || !term.IsTerminal(int(os.Stdin.Fd())) {
+		p := MustPrinter()
+		if p.Format == output.FormatJSON {
+			PrintErrorEnvelope(p, &CLIError{
+				CodeStr:    ErrCodeAuthMissing,
+				Message:    "No authentication configured (API key, wallet key, or internal token).",
+				Suggestion: "Set LAEVITAS_API_KEY=<key>, run `laevitas config set api_key <key>`, or run `laevitas wallet init --generate`.",
+			})
+			return false
+		}
 		output.Errorf("No API key configured.")
 		fmt.Fprintln(os.Stderr)
 		fmt.Fprintln(os.Stderr, "  Set one of the following before re-running:")
@@ -452,7 +529,7 @@ func onboardWallet(cfg *config.Config, reader *bufio.Reader) bool {
 
 // MustPrinter returns a printer configured from global flags.
 func MustPrinter() *output.Printer {
-	return output.NewPrinter(OutputFormat)
+	return output.NewPrinter(EffectiveOutputFormat())
 }
 
 // Itoa converts int to string.
@@ -578,11 +655,22 @@ func runAndPrintWith(client *api.Client, endpoint string, params *api.RequestPar
 	}
 
 	if err != nil {
-		printErrorEnvelope(p, err)
+		PrintErrorEnvelope(p, err)
 		if !InteractiveMode {
 			os.Exit(1)
 		}
 		return
+	}
+
+	// Inspect and enforce shared metric verification metadata.
+	verifiedOnly := EffectiveVerifiedOnly()
+	verRes := output.ApplyVerification(data, verifiedOnly)
+	data = verRes.Data
+	if p.Format == output.FormatTable && !verifiedOnly && len(verRes.UnverifiedFields) > 0 {
+		p.UnverifiedFields = make(map[string]bool, len(verRes.UnverifiedFields))
+		for _, f := range verRes.UnverifiedFields {
+			p.UnverifiedFields[f] = true
+		}
 	}
 
 	// Apply per-element transform when supplied (e.g. book-filter
@@ -626,7 +714,7 @@ func runAndPrintWith(client *api.Client, endpoint string, params *api.RequestPar
 	// JSON output: wrap in success envelope. Table/CSV: pass through.
 	printPayload := data
 	if p.Format == output.FormatJSON {
-		if wrapped, ok := wrapSuccessEnvelope(data, &client.LastMeta); ok {
+		if wrapped, ok := wrapSuccessEnvelope(data, &client.LastMeta, &verRes); ok {
 			printPayload = wrapped
 		}
 	}
@@ -637,6 +725,11 @@ func runAndPrintWith(client *api.Client, endpoint string, params *api.RequestPar
 			os.Exit(1)
 		}
 		return
+	}
+
+	// In table/CSV mode, note withheld unverified fields on stderr.
+	if p.Format != output.FormatJSON && verifiedOnly && len(verRes.WithheldFields) > 0 {
+		fmt.Fprintf(os.Stderr, "Note: withheld unverified fields: %s\n", strings.Join(verRes.WithheldFields, ", "))
 	}
 
 	// Render inline chart for time-series data in table mode.
@@ -679,8 +772,10 @@ func runAndPrintWith(client *api.Client, endpoint string, params *api.RequestPar
 		}
 	}
 
-	// Show request metadata footer
-	printRequestMeta(client, endpoint, params, recordCount, totalCount)
+	// Show request metadata footer (only in interactive human table/CSV mode).
+	if p.Format != output.FormatJSON && !AgentMode() && term.IsTerminal(int(os.Stderr.Fd())) {
+		printRequestMeta(client, endpoint, params, recordCount, totalCount)
+	}
 }
 
 func normalizeRequestInstrument(endpoint string, params *api.RequestParams) {
@@ -736,6 +831,8 @@ func printRequestMeta(client *api.Client, endpoint string, params *api.RequestPa
 		authStr = fmt.Sprintf("%s%sx402 on-chain%s", bold, green, reset)
 	case api.PaymentMethodCredit:
 		authStr = fmt.Sprintf("%s%sx402 credit%s", bold, green, reset)
+	case api.PaymentMethodInternal:
+		authStr = fmt.Sprintf("%sinternal%s", bold, reset)
 	default:
 		authStr = fmt.Sprintf("%sapi-key%s", bold, reset)
 	}
@@ -815,7 +912,7 @@ func formatBytes(b int) string {
 // Returns (payload, true) on success. On any unmarshal failure we return
 // (nil, false) and the caller falls back to printing the raw bytes — the
 // envelope is best-effort, never a hard requirement.
-func wrapSuccessEnvelope(data []byte, reqMeta *api.RequestMeta) ([]byte, bool) {
+func wrapSuccessEnvelope(data []byte, reqMeta *api.RequestMeta, verRes *output.VerificationResult) ([]byte, bool) {
 	// Build the envelope in canonical order — `success` first, then `data`,
 	// then `meta`. Go's encoding/json marshals maps in alphabetical key order,
 	// so we can't use a map for the top level; assemble the JSON bytes
@@ -823,15 +920,20 @@ func wrapSuccessEnvelope(data []byte, reqMeta *api.RequestMeta) ([]byte, bool) {
 	var dataBytes json.RawMessage
 	var metaBytes []byte
 
-	// Try envelope-shaped first: {"data": ..., "meta": ..., "count": ...}
+	// Try envelope-shaped first: {"data": ..., "meta": ..., "metadata": ..., "count": ...}
 	var env struct {
-		Data  json.RawMessage `json:"data"`
-		Meta  json.RawMessage `json:"meta,omitempty"`
-		Count *int            `json:"count,omitempty"`
+		Data     json.RawMessage `json:"data"`
+		Meta     json.RawMessage `json:"meta,omitempty"`
+		Metadata json.RawMessage `json:"metadata,omitempty"`
+		Count    *int            `json:"count,omitempty"`
 	}
 	if err := json.Unmarshal(data, &env); err == nil && len(env.Data) > 0 {
 		dataBytes = env.Data
-		if meta := buildMeta(env.Meta, env.Count, reqMeta); meta != nil {
+		rawMeta := env.Meta
+		if len(rawMeta) == 0 {
+			rawMeta = env.Metadata
+		}
+		if meta := buildMeta(rawMeta, env.Count, reqMeta, verRes); meta != nil {
 			if mb, err := json.Marshal(meta); err == nil {
 				metaBytes = mb
 			}
@@ -839,7 +941,7 @@ func wrapSuccessEnvelope(data []byte, reqMeta *api.RequestMeta) ([]byte, bool) {
 	} else {
 		// Fall back: bare array or any other JSON value.
 		dataBytes = data
-		if meta := buildMeta(nil, nil, reqMeta); meta != nil {
+		if meta := buildMeta(nil, nil, reqMeta, verRes); meta != nil {
 			if mb, err := json.Marshal(meta); err == nil {
 				metaBytes = mb
 			}
@@ -857,13 +959,14 @@ func wrapSuccessEnvelope(data []byte, reqMeta *api.RequestMeta) ([]byte, bool) {
 	return b.Bytes(), true
 }
 
-// buildMeta normalises the meta block. Merges three sources:
+// buildMeta normalises the meta block. Merges four sources:
 //   - rawMeta: the API's own meta block (next_cursor, total, count).
 //   - count:   API's top-level count field, when present (older shape).
 //   - reqMeta: client-side request meta (auth method, latency, x402 credits).
+//   - verRes:  sanitized verification map and withheld_fields (when present).
 //
 // Returns nil when there is nothing to report so callers can omit the key.
-func buildMeta(rawMeta json.RawMessage, count *int, reqMeta *api.RequestMeta) map[string]interface{} {
+func buildMeta(rawMeta json.RawMessage, count *int, reqMeta *api.RequestMeta, verRes *output.VerificationResult) map[string]interface{} {
 	meta := map[string]interface{}{}
 	if len(rawMeta) > 0 {
 		var parsed map[string]interface{}
@@ -873,12 +976,21 @@ func buildMeta(rawMeta json.RawMessage, count *int, reqMeta *api.RequestMeta) ma
 			}
 		}
 	}
+	output.SanitizeMetaMap(meta)
 	if count != nil {
 		meta["count"] = *count
 	}
+	if verRes != nil {
+		if len(verRes.Verification) > 0 {
+			meta["verification"] = verRes.Verification
+		}
+		if len(verRes.WithheldFields) > 0 {
+			meta["withheld_fields"] = verRes.WithheldFields
+		}
+	}
 	if reqMeta != nil {
 		// Auth method always reported when present so agents can confirm which
-		// path served the request (api-key, x402 credit, x402 on-chain).
+		// path served the request (api-key, x402 credit, x402 on-chain, internal).
 		if reqMeta.PaymentMethod != "" {
 			meta["auth"] = reqMeta.PaymentMethod
 		}
@@ -902,13 +1014,20 @@ func buildMeta(rawMeta json.RawMessage, count *int, reqMeta *api.RequestMeta) ma
 	return meta
 }
 
-// printErrorEnvelope emits an error in the right shape for the active output
+// PrintErrorEnvelope emits an error in the right shape for the active output
 // format. JSON mode produces {"success": false, "error": {...}} on stdout so
 // agents can parse a single shape for both success and failure. Table/CSV
-// modes fall back to the existing stderr free-text path.
-func printErrorEnvelope(p *output.Printer, err error) {
+// modes fall back to stderr free-text (with an actionable Try: hint when available).
+func PrintErrorEnvelope(p *output.Printer, err error) {
+	if p == nil {
+		p = MustPrinter()
+	}
 	if p.Format != output.FormatJSON {
 		output.PrintError(p.Format, err)
+		var cliErr *CLIError
+		if errors.As(err, &cliErr) && cliErr.Suggestion != "" {
+			fmt.Fprintf(os.Stderr, "  Try: %s\n", cliErr.Suggestion)
+		}
 		return
 	}
 
@@ -917,7 +1036,22 @@ func printErrorEnvelope(p *output.Printer, err error) {
 		"code":    api.ErrCodeUnknown,
 	}
 
-	if apiErr, ok := err.(*api.APIError); ok {
+	var cliErr *CLIError
+	var apiErr *api.APIError
+	var payErr *api.PaymentError
+	var netErr *api.NetworkError
+
+	switch {
+	case errors.As(err, &cliErr):
+		errObj["code"] = cliErr.Code()
+		errObj["message"] = cliErr.Message
+		if cliErr.StatusCode > 0 {
+			errObj["status"] = cliErr.StatusCode
+		}
+		if cliErr.Suggestion != "" {
+			errObj["suggestion"] = cliErr.Suggestion
+		}
+	case errors.As(err, &apiErr):
 		errObj["code"] = apiErr.Code()
 		errObj["status"] = apiErr.StatusCode
 		// Prefer the upstream message body over our wrapped Error() string.
@@ -925,7 +1059,10 @@ func printErrorEnvelope(p *output.Printer, err error) {
 		if apiErr.Endpoint != "" {
 			errObj["endpoint"] = apiErr.Endpoint
 		}
-	} else if payErr, ok := err.(*api.PaymentError); ok {
+		if sug := suggestionForAPIError(apiErr); sug != "" {
+			errObj["suggestion"] = sug
+		}
+	case errors.As(err, &payErr):
 		errObj["code"] = payErr.Code()
 		errObj["status"] = payErr.StatusCode
 		errObj["message"] = payErr.Message
@@ -935,8 +1072,12 @@ func printErrorEnvelope(p *output.Printer, err error) {
 		if payErr.WalletAddr != "" {
 			errObj["wallet_address"] = payErr.WalletAddr
 		}
-	} else if netErr, ok := err.(*api.NetworkError); ok {
+		if sug := suggestionForPaymentError(payErr); sug != "" {
+			errObj["suggestion"] = sug
+		}
+	case errors.As(err, &netErr):
 		errObj["code"] = netErr.Code()
+		errObj["suggestion"] = "Check network connectivity or verify --base-url / LAEVITAS_API_BASE_URL."
 	}
 
 	envelope := map[string]interface{}{
@@ -946,6 +1087,30 @@ func printErrorEnvelope(p *output.Printer, err error) {
 	enc := json.NewEncoder(p.Writer)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(envelope)
+}
+
+func suggestionForAPIError(e *api.APIError) string {
+	switch e.StatusCode {
+	case 401, 403:
+		return "Verify LAEVITAS_API_KEY, LAEVITAS_INTERNAL_TOKEN, or run `laevitas config set api_key <key>`."
+	case 404:
+		return "Run `laevitas instruments list -o json` or `laevitas <group> catalog -o json` to discover valid instrument names."
+	case 429:
+		return "Wait briefly and retry, or narrow the time window with `-p` / `-n`."
+	default:
+		return ""
+	}
+}
+
+func suggestionForPaymentError(e *api.PaymentError) string {
+	switch e.Code() {
+	case api.ErrCodeWalletNotConfigured:
+		return "Run `laevitas wallet init --generate`, `laevitas wallet set-key 0x<hex>`, or set LAEVITAS_API_KEY."
+	case api.ErrCodeInsufficientBalance:
+		return "Fund the configured wallet with USDC on Base mainnet, or use `laevitas agent balance` to check prepaid credits."
+	default:
+		return "Run `laevitas agent balance` to inspect credits or `laevitas agent quote` to purchase more."
+	}
 }
 
 // reverseJSONArray returns the same JSON payload with its top-level array

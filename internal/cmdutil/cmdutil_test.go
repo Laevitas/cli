@@ -1,9 +1,13 @@
 package cmdutil
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/laevitas/cli/internal/api"
+	"github.com/laevitas/cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
@@ -81,5 +85,95 @@ func TestNormalizeRequestInstrument(t *testing.T) {
 	normalizeRequestInstrument(api.PredictionsOHLCVT, params)
 	if params.InstrumentName != "some-CaseSensitive-Slug" {
 		t.Fatalf("prediction instrument = %q, want case preserved", params.InstrumentName)
+	}
+}
+
+func TestAgentModeDefaultsAndRequireTTY(t *testing.T) {
+	t.Setenv("LAEVITAS_AGENT", "1")
+	origOutput := OutputFormat
+	origOutputExplicit := OutputExplicit
+	origVerified := VerifiedOnly
+	origVerifiedExplicit := VerifiedOnlyExplicit
+	defer func() {
+		OutputFormat = origOutput
+		OutputExplicit = origOutputExplicit
+		VerifiedOnly = origVerified
+		VerifiedOnlyExplicit = origVerifiedExplicit
+	}()
+
+	OutputFormat = "auto"
+	OutputExplicit = false
+	VerifiedOnly = false
+	VerifiedOnlyExplicit = false
+
+	if !AgentMode() {
+		t.Fatal("expected AgentMode() == true when LAEVITAS_AGENT=1")
+	}
+	if !EffectiveVerifiedOnly() {
+		t.Fatal("expected EffectiveVerifiedOnly() == true in agent mode")
+	}
+	if got := EffectiveOutputFormat(); got != "json" {
+		t.Fatalf("EffectiveOutputFormat() = %q, want json", got)
+	}
+
+	err := RequireTTY("laevitas config init", "laevitas config set api_key <key>")
+	var cliErr *CLIError
+	if !errors.As(err, &cliErr) {
+		t.Fatalf("expected *CLIError, got %T: %v", err, err)
+	}
+	if cliErr.Code() != ErrCodeInteractiveRequired {
+		t.Fatalf("code = %q, want %q", cliErr.Code(), ErrCodeInteractiveRequired)
+	}
+	if cliErr.Suggestion == "" {
+		t.Fatal("expected non-empty suggestion on INTERACTIVE_REQUIRED")
+	}
+}
+
+func TestPrintErrorEnvelopeEmitsSuggestionAndWrapVerificationMeta(t *testing.T) {
+	var buf bytes.Buffer
+	p := &output.Printer{Format: output.FormatJSON, Writer: &buf}
+	PrintErrorEnvelope(p, &CLIError{
+		CodeStr:    ErrCodeInvalidArgs,
+		Message:    "options snapshot requires either --currency or --instrument",
+		Suggestion: "laevitas options snapshot --currency BTC",
+	})
+
+	var env struct {
+		Success bool `json:"success"`
+		Error   struct {
+			Code       string `json:"code"`
+			Message    string `json:"message"`
+			Suggestion string `json:"suggestion"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal error envelope: %v", err)
+	}
+	if env.Success || env.Error.Code != ErrCodeInvalidArgs || env.Error.Suggestion != "laevitas options snapshot --currency BTC" {
+		t.Fatalf("unexpected error envelope: %+v", env)
+	}
+
+	raw := []byte(`{"data":[{"funding_rate":0.0001,"draft_val":5}],"meta":{"verification":{"funding_rate":true,"draft_val":false}}}`)
+	ver := output.ApplyVerification(raw, true)
+	wrapped, ok := wrapSuccessEnvelope(ver.Data, &api.RequestMeta{PaymentMethod: api.PaymentMethodInternal}, &ver)
+	if !ok {
+		t.Fatal("wrapSuccessEnvelope returned ok=false")
+	}
+	var okEnv struct {
+		Success bool `json:"success"`
+		Meta    struct {
+			Auth           string          `json:"auth"`
+			Verification   map[string]bool `json:"verification"`
+			WithheldFields []string        `json:"withheld_fields"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(wrapped, &okEnv); err != nil {
+		t.Fatalf("unmarshal success envelope: %v", err)
+	}
+	if !okEnv.Success || okEnv.Meta.Auth != api.PaymentMethodInternal {
+		t.Fatalf("unexpected success envelope meta: %+v", okEnv.Meta)
+	}
+	if len(okEnv.Meta.WithheldFields) != 1 || okEnv.Meta.WithheldFields[0] != "draft_val" {
+		t.Fatalf("unexpected withheld_fields: %+v", okEnv.Meta.WithheldFields)
 	}
 }
