@@ -159,6 +159,13 @@ cross-instrument flow (max 30-day window).`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := tradesFlags.CommonFlags.ToParams()
+		// When looking up a specific block_trade_id without explicit time flags,
+		// omit Start/End so API v2's 30-day default lookback applies instead of
+		// the CLI's 7-day default window.
+		if tradesFlags.BlockTradeID != "" && tradesFlags.Period == "" && tradesFlags.Start == "" && tradesFlags.End == "" {
+			params.Start = ""
+			params.End = ""
+		}
 		params.InstrumentName = tradesFlags.InstrumentName
 		params.BlockTradeID = tradesFlags.BlockTradeID
 		params.Direction = tradesFlags.Direction
@@ -209,6 +216,7 @@ Flag notes:
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := tradesSummaryFlags.CommonFlags.ToParams()
+		params.Exchange = cmdutil.Exchange
 		params.GroupBy = tradesSummaryFlags.GroupBy
 		params.SortBy = tradesSummaryFlags.SortBy
 		params.Direction = tradesSummaryFlags.Direction

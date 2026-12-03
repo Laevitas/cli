@@ -54,6 +54,9 @@ func init() {
 }
 
 func runFlow(cmd *cobra.Command, args []string) error {
+	if err := cmdutil.RequireTTY("laevitas dash flow", "For scripts/agents, use `laevitas ws <market> trades <exchange:instrument>` (NDJSON) or `laevitas <market> flow --currency BTC -o json`."); err != nil {
+		return err
+	}
 	exchange := ""
 	if cmdutil.ExchangeExplicit {
 		exchange = cmdutil.Exchange

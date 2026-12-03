@@ -277,4 +277,120 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 			t.Fatalf("refreshed=%v answer=%q", refreshed, res.Answer)
 		}
 	})
+
+	t.Run("EOF without run.finished fails cleanly without clobbering saved session", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.started\ndata: {\"run_id\":\"r-partial\"}\n\nevent: text.delta\ndata: {\"text\":\"partial\"}\n\n")
+		}))
+		defer server.Close()
+
+		saveAskState(askLocalState{
+			LastSessionID: "sess-good",
+			BackendURL:    server.URL,
+		})
+
+		_, err := Run(context.Background(), Options{
+			Question:   "hello",
+			SessionID:  "sess-broken",
+			BackendURL: server.URL,
+		})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskStreamError {
+			t.Fatalf("expected ASK_STREAM_ERROR on truncated stream, got %v", err)
+		}
+		if st, ok := loadAskState(server.URL); !ok || st.LastSessionID != "sess-good" {
+			t.Fatalf("failed run overwrote saved session state: %+v (ok=%v)", st, ok)
+		}
+	})
+
+	t.Run("HTTP 409 session_busy and non-HTTPS/redirect refusals", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+
+		// Non-HTTPS non-loopback rejected before network call
+		_, err := Run(context.Background(), Options{
+			Question:   "hello",
+			SessionID:  "sess-1",
+			BackendURL: "http://evil.example",
+		})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeInvalidArgs {
+			t.Fatalf("expected INVALID_ARGS for non-HTTPS backend URL, got %v", err)
+		}
+
+		// HTTP 409 conflict
+		conflictSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"session_busy","message":"Session has an active run"}}`))
+		}))
+		defer conflictSrv.Close()
+
+		_, err = Run(context.Background(), Options{
+			Question:   "hello",
+			SessionID:  "sess-1",
+			BackendURL: conflictSrv.URL,
+		})
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskStreamError || cliErr.StatusCode != http.StatusConflict {
+			t.Fatalf("expected 409 ASK_STREAM_ERROR, got %v", err)
+		}
+
+		// HTTP 307 redirect refused without following
+		redirHits := 0
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirHits++
+		}))
+		defer target.Close()
+		redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+		}))
+		defer redirSrv.Close()
+
+		_, err = Run(context.Background(), Options{
+			Question:   "hello",
+			SessionID:  "sess-1",
+			BackendURL: redirSrv.URL,
+		})
+		if err == nil || redirHits != 0 {
+			t.Fatalf("expected redirect refusal (hits=%d), got err=%v", redirHits, err)
+		}
+	})
+
+	t.Run("split private tokens across text.delta chunks are scrubbed in non-JSON mode", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w,
+				"event: text.delta\ndata: {\"text\":\"Check met\"}\n\n"+
+					"event: text.delta\ndata: {\"text\":\"ric:secret.iv and iss\"}\n\n"+
+					"event: text.delta\ndata: {\"text\":\"ue:42 ok\"}\n\n"+
+					"event: run.finished\ndata: {\"run_id\":\"r-split\",\"status\":\"done\"}\n\n",
+			)
+		}))
+		defer server.Close()
+
+		var stdout, stderr bytes.Buffer
+		res, err := Run(context.Background(), Options{
+			Question:   "test",
+			SessionID:  "sess-split",
+			BackendURL: server.URL,
+			JSONOutput: false,
+			Out:        &stdout,
+			ErrOut:     &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		for _, forbidden := range []string{"metric:", "issue:"} {
+			if strings.Contains(stdout.String(), forbidden) || strings.Contains(res.Answer, forbidden) {
+				t.Fatalf("split private token %q leaked: stdout=%q answer=%q", forbidden, stdout.String(), res.Answer)
+			}
+		}
+	})
 }

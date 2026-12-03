@@ -291,8 +291,10 @@ type RequestParams struct {
 
 	// Options GEX filters
 	Expiry             string
+	ProfileGroup       string
 	ContributionBasis  string
 	MinAbsContribution float64
+	IncludeExpiries    bool
 
 	// Cross-product instruments registry. BaseCurrency is distinct from
 	// Currency: the registry endpoint uses ?base_currency, while product
@@ -414,11 +416,17 @@ func (c *Client) buildURL(path string, params *RequestParams) string {
 	if params.Expiry != "" {
 		q.Set("expiry", params.Expiry)
 	}
+	if params.ProfileGroup != "" {
+		q.Set("profile_group", params.ProfileGroup)
+	}
 	if params.ContributionBasis != "" {
 		q.Set("contribution_basis", params.ContributionBasis)
 	}
 	if params.MinAbsContribution > 0 {
 		q.Set("min_abs_contribution", fmt.Sprintf("%g", params.MinAbsContribution))
+	}
+	if params.IncludeExpiries {
+		q.Set("include_expiries", "true")
 	}
 	if params.Category != "" {
 		q.Set("category", params.Category)
@@ -500,10 +508,38 @@ func isNetworkError(err error) bool {
 
 const maxRetries = 3
 
+// isAllowedInternalHost validates that rawURL targets an explicit in-cluster or
+// loopback host before X-Internal-Service is ever attached. Public or arbitrary
+// hosts are refused fail-closed so the internal token can never leak off-cluster.
+func isAllowedInternalHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	switch host {
+	case "svc-apiv2.prod.svc.cluster.local",
+		"svc-apiv2-dev.dev.svc.cluster.local",
+		"localhost",
+		"127.0.0.1",
+		"::1":
+		return true
+	}
+	return strings.HasSuffix(host, ".svc.cluster.local") && len(host) > len(".svc.cluster.local")
+}
+
 // Do performs an authenticated API request and returns the raw body.
 // It automatically retries on 429 with exponential backoff and wraps
 // network errors with user-friendly messages.
 func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) {
+	if c.internalToken != "" && !isAllowedInternalHost(c.baseURL) {
+		return nil, &APIError{
+			StatusCode: http.StatusForbidden,
+			Message:    fmt.Sprintf("Refused to send internal service token to non-internal host %q. Allowed hosts: *.svc.cluster.local, localhost, 127.0.0.1, ::1.", c.baseURL),
+			Endpoint:   path,
+		}
+	}
+
 	fullURL := c.buildURL(path, params)
 	c.LastMeta = RequestMeta{} // reset for each call
 	startTime := time.Now()
@@ -569,16 +605,27 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 					fmt.Fprintf(os.Stderr, "%s: %s\n", k, v)
 				}
 			}
-			// Print body (truncated at 2000 chars for readability)
+			// Print body (redacted and truncated at 2000 chars for readability)
 			bodyStr := string(body)
+			if c.internalToken != "" {
+				bodyStr = strings.ReplaceAll(bodyStr, c.internalToken, "[redacted]")
+			}
+			if c.apiKey != "" {
+				bodyStr = strings.ReplaceAll(bodyStr, c.apiKey, config.MaskKey(c.apiKey))
+			}
+			if c.creditToken != "" {
+				bodyStr = strings.ReplaceAll(bodyStr, c.creditToken, config.MaskKey(c.creditToken))
+			}
 			if len(bodyStr) > 2000 {
 				bodyStr = bodyStr[:2000] + "\n... (truncated)"
 			}
 			fmt.Fprintf(os.Stderr, "\n%s\n", bodyStr)
 		}
 
-		// Cache credit token and credits remaining from any response
-		c.extractCreditHeaders(resp)
+		// Cache credit token and credits remaining from any response (never in internal-token mode)
+		if c.internalToken == "" {
+			c.extractCreditHeaders(resp)
+		}
 
 		if resp.StatusCode == http.StatusOK {
 			// Track request metadata

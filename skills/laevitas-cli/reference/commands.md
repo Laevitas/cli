@@ -84,11 +84,11 @@ Instrument format: `BTC-27MAR26-70000-C` (currency-maturity-strike-type; `C` = c
 
 ```bash
 laevitas options gex catalog [--currency BTC] [--exchange deribit]
-laevitas options gex latest --currency BTC|ETH [--date ISO] [--expiry 28MAR26]
-laevitas options gex history --currency BTC|ETH [--expiry 28MAR26] [-p PERIOD] [--start ISO] [--end ISO] [--sort-dir ASC|DESC] [-n LIMIT]
-laevitas options gex strikes --currency BTC|ETH [--date ISO] [--expiry 28MAR26] [--strike-min N] [--strike-max N] [--contribution-basis BASIS] [--min-abs-contribution N] [-n LIMIT] [--sort-dir ASC|DESC]
+laevitas options gex latest --currency BTC|ETH [--date ISO] [-n LIMIT]
+laevitas options gex history --currency BTC|ETH [-p PERIOD] [--start ISO] [--end ISO] [--sort-dir ASC|DESC] [-n LIMIT]
+laevitas options gex strikes --currency BTC|ETH [--date ISO] [--expiry 28MAR26] [--strike-min N] [--strike-max N] [--contribution-basis weighted|raw] [--min-abs-contribution N] [--include-expiries] [--cursor CURSOR] [-n LIMIT] [--sort-dir ASC|DESC]
 laevitas options gex term-structure --currency BTC|ETH [--date ISO] [--expiry 28MAR26] [-n LIMIT] [--sort-dir ASC|DESC]
-laevitas options gex profile --currency BTC|ETH [--date ISO] [--expiry 28MAR26] [--strike-min N] [--strike-max N] [--contribution-basis BASIS] [--min-abs-contribution N] [-n LIMIT]
+laevitas options gex profile --currency BTC|ETH [--date ISO] [--profile-group GROUP] [--strike-min N] [--strike-max N] [--cursor CURSOR] [-n LIMIT] [--sort-dir ASC|DESC]
 ```
 
 ### Volatility surface (under options)

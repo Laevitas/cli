@@ -176,4 +176,32 @@ func TestPrintErrorEnvelopeEmitsSuggestionAndWrapVerificationMeta(t *testing.T) 
 	if len(okEnv.Meta.WithheldFields) != 1 || okEnv.Meta.WithheldFields[0] != "draft_val" {
 		t.Fatalf("unexpected withheld_fields: %+v", okEnv.Meta.WithheldFields)
 	}
+
+	// Unwrapped object (like options flow) should hoist meta/metadata without duplicating inside .data.
+	flowRaw := []byte(`{"summary":{"total_premium_usd":100,"bad_col":5},"metadata":{"verification":{"total_premium_usd":true,"bad_col":false}}}`)
+	flowVer := output.ApplyVerification(flowRaw, true)
+	flowWrapped, ok := wrapSuccessEnvelope(flowVer.Data, nil, &flowVer)
+	if !ok {
+		t.Fatal("wrapSuccessEnvelope failed on unwrapped flow payload")
+	}
+	var flowEnv struct {
+		Success bool                       `json:"success"`
+		Data    map[string]json.RawMessage `json:"data"`
+		Meta    struct {
+			Verification   map[string]bool `json:"verification"`
+			WithheldFields []string        `json:"withheld_fields"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(flowWrapped, &flowEnv); err != nil {
+		t.Fatalf("unmarshal flow envelope: %v", err)
+	}
+	if _, dup := flowEnv.Data["meta"]; dup {
+		t.Fatalf("meta duplicated inside .data: %s", string(flowWrapped))
+	}
+	if _, dup := flowEnv.Data["metadata"]; dup {
+		t.Fatalf("metadata duplicated inside .data: %s", string(flowWrapped))
+	}
+	if len(flowEnv.Meta.WithheldFields) != 1 || flowEnv.Meta.WithheldFields[0] != "bad_col" {
+		t.Fatalf("unexpected flow withheld_fields: %+v", flowEnv.Meta.WithheldFields)
+	}
 }

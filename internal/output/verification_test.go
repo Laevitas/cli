@@ -118,3 +118,58 @@ func TestApplyVerificationMetadataFallbackAndHumanTableMarkers(t *testing.T) {
 		t.Fatalf("table output leaked private terminology:\n%s", tableOut)
 	}
 }
+
+func TestApplyVerificationUnwrappedFlowNestedDataMetaAndPrivateScrubbing(t *testing.T) {
+	// 1. Unwrapped options-flow shape with metadata.verification and issue: ID.
+	unwrapped := []byte(`{
+		"summary": {"total_premium_usd": 500000, "draft_skew": 9.1},
+		"notable_trades": [{"instrument_name": "BTC-26JUN26-100000-C", "draft_skew": 3.4}],
+		"metadata": {
+			"issue:internal_flag": "hidden",
+			"verification": {
+				"total_premium_usd": true,
+				"draft_skew": false,
+				"issue:leak": false
+			}
+		}
+	}`)
+	res := ApplyVerification(unwrapped, true)
+	if len(res.WithheldFields) != 1 || res.WithheldFields[0] != "draft_skew" {
+		t.Fatalf("unwrapped WithheldFields = %v, want [draft_skew]", res.WithheldFields)
+	}
+	outStr := string(res.Data)
+	for _, forbidden := range []string{"draft_skew", "9.1", "3.4", "issue:"} {
+		if strings.Contains(outStr, forbidden) {
+			t.Fatalf("unwrapped sanitized output leaked %q:\n%s", forbidden, outStr)
+		}
+	}
+
+	// 2. Nested data.meta.verification hoisted into top-level meta.
+	nested := []byte(`{
+		"data": {
+			"summary": {"ok_metric": 10, "bad_metric": 99},
+			"meta": {"verification": {"ok_metric": true, "bad_metric": false}}
+		}
+	}`)
+	nres := ApplyVerification(nested, true)
+	if len(nres.WithheldFields) != 1 || nres.WithheldFields[0] != "bad_metric" {
+		t.Fatalf("nested WithheldFields = %v, want [bad_metric]", nres.WithheldFields)
+	}
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(nres.Data, &parsed); err != nil {
+		t.Fatalf("unmarshal nested: %v", err)
+	}
+	if _, hasTopMeta := parsed["meta"]; !hasTopMeta {
+		t.Fatalf("expected hoisted top-level meta in %s", string(nres.Data))
+	}
+	if strings.Contains(string(parsed["data"]), "bad_metric") || strings.Contains(string(parsed["data"]), "verification") {
+		t.Fatalf("nested data still contains bad_metric or duplicate verification: %s", string(parsed["data"]))
+	}
+
+	// 3. Private meta keys scrubbed even when verification is empty.
+	emptyVer := []byte(`{"data":[{"a":1}],"meta":{"ontology_version":"v9","verification":{}}}`)
+	eres := ApplyVerification(emptyVer, true)
+	if strings.Contains(strings.ToLower(string(eres.Data)), "ontology") || strings.Contains(string(eres.Data), "verification") {
+		t.Fatalf("private key or empty verification not scrubbed: %s", string(eres.Data))
+	}
+}

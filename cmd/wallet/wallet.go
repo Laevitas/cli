@@ -147,8 +147,7 @@ holds no other state.`,
 		// Validate by attempting to derive the address.
 		pc, err := x402.NewPaymentClient(key)
 		if err != nil {
-			output.Errorf("Invalid wallet key: %v", err)
-			return err
+			return fmt.Errorf("invalid wallet key: %w", err)
 		}
 		addr := pc.Address()
 
@@ -241,7 +240,10 @@ interactive user sees what to do, while scripts using
 			// the actionable hint so interactive users know what's missing.
 			fmt.Println()
 			fmt.Fprintln(os.Stderr, `no wallet key configured — run "laevitas wallet init" or set LAEVITAS_WALLET_KEY`)
-			os.Exit(1)
+			if !cmdutil.InteractiveMode {
+				os.Exit(1)
+			}
+			return cmdutil.MarkPrinted(fmt.Errorf("no wallet key configured"))
 		}
 		fmt.Println(state.Address)
 		return nil

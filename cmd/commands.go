@@ -43,6 +43,7 @@ type commandManifest struct {
 type commandManifestE struct {
 	Path         string                `json:"path"`
 	Short        string                `json:"short"`
+	Summary      string                `json:"summary,omitempty"`
 	Long         string                `json:"long,omitempty"`
 	Args         []commandManifestArg  `json:"args"`
 	Flags        []commandManifestFlag `json:"flags"`
@@ -155,19 +156,36 @@ func buildCommandManifestWithOptions(root *cobra.Command, filter string, readOnl
 		if c.Name() == "help" || c.Hidden {
 			return
 		}
-		path := append(prefix, c.Name())
+		path := append(append([]string(nil), prefix...), c.Name())
 		// Skip the root command itself; we want only its children.
 		if len(path) > 1 {
-			entry := buildEntry(c, path, endpoints)
-			if !readOnlyOnly || entry.ReadOnly {
-				entries = append(entries, entry)
-			}
+			entries = append(entries, buildEntry(c, path, endpoints))
 		}
 		for _, sub := range c.Commands() {
 			walk(sub, path)
 		}
 	}
 	walk(root, nil)
+
+	if readOnlyOnly {
+		// Identify non-leaf parent group commands (any path that is a strict
+		// token prefix of another command) so --read-only surfaces only
+		// executable leaf commands.
+		parents := make(map[string]bool)
+		for _, e := range entries {
+			parts := strings.Fields(e.Path)
+			for i := 1; i < len(parts); i++ {
+				parents[strings.Join(parts[:i], " ")] = true
+			}
+		}
+		filtered := make([]commandManifestE, 0, len(entries))
+		for _, e := range entries {
+			if e.ReadOnly && !parents[e.Path] {
+				filtered = append(filtered, e)
+			}
+		}
+		entries = filtered
+	}
 
 	// Apply --filter (case-insensitive substring match on path).
 	if filter != "" {
@@ -197,9 +215,14 @@ func buildCommandManifestWithOptions(root *cobra.Command, filter string, readOnl
 func buildEntry(c *cobra.Command, path []string, endpoints map[string]string) commandManifestE {
 	pathStr := strings.Join(path[1:], " ") // drop the "laevitas" root
 	meta := commandIntents[pathStr]
+	summary := meta.Intent
+	if summary == "" {
+		summary = c.Short
+	}
 	return commandManifestE{
 		Path:           pathStr,
 		Short:          c.Short,
+		Summary:        summary,
 		Long:           strings.TrimSpace(c.Long),
 		Args:           parseArgsFromUse(c.Use),
 		Flags:          collectFlags(c),
@@ -374,11 +397,21 @@ func commandIsStreaming(path string) bool {
 }
 
 // commandIsReadOnly reports whether a command is safe for autonomous read-only
-// agent invocation (no wallet/payment/key/config mutations, no streaming/TUI
-// hangs, and no recursive assistant invocations).
+// agent invocation (no wallet/payment/key/config/account mutations, no
+// streaming/TUI hangs, no local-environment probing, and no recursive assistant
+// invocations).
 func commandIsReadOnly(path string) bool {
 	switch {
 	case path == "wallet" || strings.HasPrefix(path, "wallet "):
+		return false
+	case path == "config" || strings.HasPrefix(path, "config "):
+		return false
+	case (path == "agent" || strings.HasPrefix(path, "agent ")) &&
+		path != "agent catalog" && path != "agent sample":
+		return false
+	case path == "doctor":
+		return false
+	case path == "completion" || strings.HasPrefix(path, "completion "):
 		return false
 	case path == "ws" || strings.HasPrefix(path, "ws "):
 		return false
@@ -389,12 +422,6 @@ func commandIsReadOnly(path string) bool {
 	case path == "update":
 		return false
 	case path == "ask" || strings.HasPrefix(path, "ask "):
-		return false
-	case path == "config init" || path == "config set" || path == "config unset":
-		return false
-	case path == "agent pay" || path == "agent quote" || path == "agent login" ||
-		path == "agent logout" || path == "agent claim" || path == "agent mcp" ||
-		path == "agent partner ask" || path == "agent keys" || strings.HasPrefix(path, "agent keys "):
 		return false
 	default:
 		return true

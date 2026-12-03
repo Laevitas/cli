@@ -67,6 +67,9 @@ var demoCmd = &cobra.Command{
 	Short:  "Stub dashboard for kernel verification — single empty panel",
 	Hidden: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := cmdutil.RequireTTY("laevitas dash demo", "For scripts/agents, use `laevitas ws ...` (NDJSON) or REST commands with `-o json`."); err != nil {
+			return err
+		}
 		cfg, err := config.Load()
 		if err != nil {
 			return fmt.Errorf("loading config: %w", err)

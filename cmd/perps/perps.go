@@ -400,6 +400,7 @@ Flag notes:
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := tradesSummaryFlags.CommonFlags.ToParams()
+		params.Exchange = cmdutil.Exchange
 		params.GroupBy = tradesSummaryFlags.GroupBy
 		params.Direction = tradesSummaryFlags.Direction
 		params.BlockOnly = tradesSummaryFlags.BlockOnly

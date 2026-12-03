@@ -29,6 +29,19 @@ func TestCommandManifestReadOnlyExcludesMutatingAndInteractive(t *testing.T) {
 		"wallet init",
 		"wallet set-key",
 		"wallet unset",
+		"config",
+		"config show",
+		"config path",
+		"config init",
+		"config set",
+		"config unset",
+		"agent",
+		"agent account",
+		"agent balance",
+		"agent usage",
+		"agent status",
+		"agent partner",
+		"agent partner inspect",
 		"agent pay",
 		"agent quote",
 		"agent login",
@@ -39,14 +52,23 @@ func TestCommandManifestReadOnlyExcludesMutatingAndInteractive(t *testing.T) {
 		"agent keys revoke",
 		"agent mcp",
 		"agent partner ask",
+		"doctor",
+		"completion",
 		"ws",
 		"dash",
 		"watch",
-		"config init",
-		"config set",
-		"config unset",
 		"update",
 		"ask",
+		// Non-leaf parent group commands must also be excluded from --read-only.
+		"options",
+		"options gex",
+		"options vol-surface",
+		"futures",
+		"perps",
+		"spot",
+		"analytics",
+		"instruments",
+		"predictions",
 	}
 	for _, path := range mustExclude {
 		if _, found := seen[path]; found {
@@ -55,6 +77,8 @@ func TestCommandManifestReadOnlyExcludesMutatingAndInteractive(t *testing.T) {
 	}
 
 	mustInclude := []string{
+		"agent catalog",
+		"agent sample",
 		"options trades",
 		"options trades-summary",
 		"options snapshot",
@@ -67,8 +91,12 @@ func TestCommandManifestReadOnlyExcludesMutatingAndInteractive(t *testing.T) {
 		"analytics realized-volatility",
 	}
 	for _, path := range mustInclude {
-		if _, found := seen[path]; !found {
+		entry, found := seen[path]
+		if !found {
 			t.Fatalf("expected read-only command %q in --read-only manifest", path)
+		}
+		if entry.Summary == "" {
+			t.Fatalf("expected non-empty Summary on manifest entry %q", path)
 		}
 	}
 }

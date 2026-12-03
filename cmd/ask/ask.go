@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -153,6 +154,28 @@ func resolveBackendURL(flagVal string) string {
 	return DefaultBackendURL
 }
 
+func validateBackendURL(raw string) (string, error) {
+	cleaned := strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(cleaned)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeInvalidArgs,
+			Message:    fmt.Sprintf("invalid backend URL %q", raw),
+			Suggestion: "Use an HTTPS backend URL such as https://be.laevitas.ch (or http://localhost for local development).",
+		}
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback) {
+		return "", &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeInvalidArgs,
+			Message:    fmt.Sprintf("refusing non-HTTPS backend URL %q (credentials require HTTPS except on localhost/127.0.0.1/::1)", raw),
+			Suggestion: "Use an https:// URL for --backend-url / LAEVITAS_BACKEND_URL.",
+		}
+	}
+	return cleaned, nil
+}
+
 // Run executes the `laevitas ask` workflow end-to-end.
 func Run(ctx context.Context, opts Options) (*AskResult, error) {
 	if strings.TrimSpace(opts.Question) == "" {
@@ -168,12 +191,16 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 	if opts.ErrOut == nil {
 		opts.ErrOut = os.Stderr
 	}
-	backendURL := resolveBackendURL(opts.BackendURL)
+	backendURL, err := validateBackendURL(resolveBackendURL(opts.BackendURL))
+	if err != nil {
+		return nil, err
+	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{
 			// Long timeout to accommodate streaming assistant responses.
-			Timeout: 5 * time.Minute,
+			Timeout:       5 * time.Minute,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
 
@@ -227,18 +254,21 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 		sessionID = createdID
 	}
 
-	saveAskState(askLocalState{
-		LastSessionID: sessionID,
-		AgentID:       agentID,
-		BackendURL:    backendURL,
-		UpdatedAt:     time.Now().UTC(),
-	})
-
 	// 3. Send message and stream SSE events
 	res, err := c.sendMessageAndStream(ctx, sessionID, agentID, opts.Question, opts.JSONOutput, opts.Out, opts.ErrOut)
 	if err != nil {
 		return nil, err
 	}
+
+	// Persist session state only after the message run succeeds so failed
+	// auth/plan/network attempts never overwrite a working saved session.
+	saveAskState(askLocalState{
+		LastSessionID: res.SessionID,
+		AgentID:       res.AgentID,
+		BackendURL:    backendURL,
+		UpdatedAt:     time.Now().UTC(),
+	})
+
 	return res, nil
 }
 
@@ -511,6 +541,16 @@ func (c *askClient) doRequest(ctx context.Context, method, path string, body any
 		}
 	}
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskStreamError,
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("Assistant backend returned unexpected redirect (HTTP %d); redirects are refused to protect credentials.", resp.StatusCode),
+			Suggestion: "Verify --backend-url / LAEVITAS_BACKEND_URL points directly to the API origin.",
+		}
+	}
+
 	return resp, nil
 }
 
@@ -648,9 +688,16 @@ func (c *askClient) sendMessageAndStream(
 	jsonOutput bool,
 	out, errOut io.Writer,
 ) (*AskResult, error) {
+	idempotencyKey, err := newUUIDv4()
+	if err != nil {
+		return nil, &cmdutil.CLIError{
+			CodeStr: cmdutil.ErrCodeAskStreamError,
+			Message: fmt.Sprintf("Failed to generate request ID: %s", err),
+		}
+	}
 	payload := map[string]any{
 		"text":            question,
-		"idempotency_key": newUUIDv4(),
+		"idempotency_key": idempotencyKey,
 		"context": map[string]any{
 			"channel": "cli",
 		},
@@ -672,7 +719,6 @@ func (c *askClient) sendMessageAndStream(
 		AgentID:    agentID,
 		Steps:      []AskStep{},
 		PanelLinks: []string{},
-		Status:     "done",
 	}
 
 	// Handle direct JSON response gracefully if backend responded non-streaming.
@@ -696,6 +742,8 @@ func (c *askClient) sendMessageAndStream(
 		res.Answer = SanitizeAnswerText(firstNonEmpty(direct.Answer, direct.Text))
 		if direct.Status != "" {
 			res.Status = direct.Status
+		} else {
+			res.Status = "done"
 		}
 		for _, link := range direct.PanelLinks {
 			res.PanelLinks = appendUnique(res.PanelLinks, link)
@@ -711,23 +759,23 @@ func (c *askClient) sendMessageAndStream(
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var (
-		eventName   string
-		dataLines   []string
-		answerBuf   strings.Builder
-		stepByCall  = map[string]int{}
-		streamedAny bool
+		eventName      string
+		dataLines      []string
+		answerBuf      strings.Builder
+		stepByCall     = map[string]int{}
+		sawRunFinished bool
 	)
 
 	dispatch := func() error {
 		if len(dataLines) == 0 && eventName == "" {
 			return nil
 		}
-		rawData := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		rawData := strings.Join(dataLines, "\n")
 		ev := strings.TrimSpace(eventName)
 		eventName = ""
 		dataLines = nil
 
-		if rawData == "" || rawData == "[DONE]" {
+		if strings.TrimSpace(rawData) == "" || strings.TrimSpace(rawData) == "[DONE]" {
 			return nil
 		}
 
@@ -793,34 +841,29 @@ func (c *askClient) sendMessageAndStream(
 			}
 
 		case "text.delta":
+			// Buffer deltas and sanitize the reassembled answer before printing on
+			// run.finished so private tokens split across chunk boundaries can never leak.
 			chunk := firstNonEmpty(strField(obj, "text"), strField(obj, "delta"), strField(obj, "content"))
 			if chunk != "" {
-				clean := SanitizeAnswerText(chunk)
-				answerBuf.WriteString(clean)
-				if !jsonOutput {
-					fmt.Fprint(out, clean)
-					streamedAny = true
-				}
+				answerBuf.WriteString(chunk)
 			}
 
 		case "run.finished":
+			sawRunFinished = true
 			if v := strField(obj, "run_id"); v != "" {
 				res.RunID = v
 			}
 			if v := strField(obj, "status"); v != "" {
 				res.Status = v
+			} else if res.Status == "" {
+				res.Status = "done"
 			}
 			for _, link := range extractPanelLinks(obj) {
 				res.PanelLinks = appendUnique(res.PanelLinks, link)
 			}
 			if answerBuf.Len() == 0 {
 				if finalTxt := firstNonEmpty(strField(obj, "text"), strField(obj, "answer")); finalTxt != "" {
-					clean := SanitizeAnswerText(finalTxt)
-					answerBuf.WriteString(clean)
-					if !jsonOutput {
-						fmt.Fprint(out, clean)
-						streamedAny = true
-					}
+					answerBuf.WriteString(finalTxt)
 				}
 			}
 
@@ -849,7 +892,8 @@ func (c *askClient) sendMessageAndStream(
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			// Per the SSE spec, remove only a single optional leading space after "data:".
+			dataLines = append(dataLines, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
 			continue
 		}
 	}
@@ -864,11 +908,22 @@ func (c *askClient) sendMessageAndStream(
 		return nil, err
 	}
 
+	if !sawRunFinished {
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskStreamError,
+			Message:    "Assistant stream ended before completion",
+			Suggestion: "Retry with --session " + sessionID + " or --follow-up.",
+		}
+	}
+
 	res.Answer = SanitizeAnswerText(answerBuf.String())
 
 	if !jsonOutput {
-		if streamedAny && !strings.HasSuffix(res.Answer, "\n") {
-			fmt.Fprintln(out)
+		if res.Answer != "" {
+			fmt.Fprint(out, res.Answer)
+			if !strings.HasSuffix(res.Answer, "\n") {
+				fmt.Fprintln(out)
+			}
 		}
 		if len(res.PanelLinks) > 0 {
 			fmt.Fprintln(out)
@@ -884,7 +939,7 @@ func (c *askClient) sendMessageAndStream(
 
 // ─── Sanitization (never leak private definition/ontology tool names or IDs) ─
 
-var privateIDPattern = regexp.MustCompile(`\b(?:metric|conflict):[A-Za-z0-9_.:/-]+\b`)
+var privateIDPattern = regexp.MustCompile(`\b(?:metric|conflict|issue):[A-Za-z0-9_.:/-]+\b`)
 var ontologyWordPattern = regexp.MustCompile(`(?i)\bontolog(?:y|ies|ical)\b`)
 
 // SanitizeStep maps any internal definition/schema lookup tool strictly to
@@ -927,6 +982,7 @@ func isDefinitionStep(parts ...string) bool {
 		if strings.Contains(low, "ontology") ||
 			strings.Contains(low, "metric:") ||
 			strings.Contains(low, "conflict:") ||
+			strings.Contains(low, "issue:") ||
 			low == "definitions" ||
 			low == "definition" ||
 			strings.Contains(low, "definition") ||
@@ -999,6 +1055,40 @@ func mapHTTPError(status int, body []byte) *cmdutil.CLIError {
 			StatusCode: status,
 			Message:    msg,
 			Suggestion: "Upgrade your Laevitas subscription at https://app.laevitas.ch/billing to enable the AI assistant.",
+		}
+
+	case http.StatusConflict:
+		combined := strings.ToLower(code + " " + msg)
+		if strings.Contains(combined, "session_busy") || strings.Contains(combined, "busy") {
+			if msg == "" {
+				msg = "Another assistant run is already active in this session."
+			}
+			return &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskStreamError,
+				StatusCode: status,
+				Message:    msg,
+				Suggestion: "Wait for the active run to finish or start a fresh session without --follow-up.",
+			}
+		}
+		if strings.Contains(combined, "model_not_priced") || strings.Contains(combined, "model") {
+			if msg == "" {
+				msg = "The selected assistant model is unavailable for billing."
+			}
+			return &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskStreamError,
+				StatusCode: status,
+				Message:    msg,
+				Suggestion: "Select a different agent with --agent <id> or update the agent model in https://app.laevitas.ch/workspace.",
+			}
+		}
+		if msg == "" {
+			msg = "Assistant request conflict (HTTP 409)."
+		}
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskStreamError,
+			StatusCode: status,
+			Message:    msg,
+			Suggestion: "Wait briefly and retry, or omit --follow-up to start a new session.",
 		}
 
 	default:
@@ -1146,10 +1236,12 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func newUUIDv4() string {
+func newUUIDv4() (string, error) {
 	b := make([]byte, 16)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
 }

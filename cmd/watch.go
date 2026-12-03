@@ -322,6 +322,12 @@ func resolveWatchCommand(args []string) (string, *api.RequestParams, error) {
 	if f := cmd.Flags().Lookup("expiry"); f != nil && f.Value.String() != "" {
 		params.Expiry = f.Value.String()
 	}
+	if f := cmd.Flags().Lookup("profile-group"); f != nil && f.Value.String() != "" {
+		params.ProfileGroup = f.Value.String()
+	}
+	if f := cmd.Flags().Lookup("include-expiries"); f != nil && f.Value.String() == "true" {
+		params.IncludeExpiries = true
+	}
 	if f := cmd.Flags().Lookup("contribution-basis"); f != nil && f.Value.String() != "" {
 		params.ContributionBasis = f.Value.String()
 	}

@@ -601,7 +601,11 @@ func RunAndPrintFiltered(client *api.Client, endpoint string, params *api.Reques
 	// Same validation as the WS path so agents see consistent errors
 	// regardless of transport.
 	if err := filters.Validate(); err != nil {
-		output.Errorf("%s", err.Error())
+		PrintErrorEnvelope(MustPrinter(), &CLIError{
+			CodeStr:    ErrCodeInvalidArgs,
+			Message:    err.Error(),
+			Suggestion: "Use a valid --depth value (e.g. --depth 10, 20, 50, or 100).",
+		})
 		if !InteractiveMode {
 			os.Exit(1)
 		}
@@ -929,19 +933,18 @@ func wrapSuccessEnvelope(data []byte, reqMeta *api.RequestMeta, verRes *output.V
 	}
 	if err := json.Unmarshal(data, &env); err == nil && len(env.Data) > 0 {
 		dataBytes = env.Data
-		rawMeta := env.Meta
-		if len(rawMeta) == 0 {
-			rawMeta = env.Metadata
-		}
+		rawMeta := mergeRawMetaObjects(env.Metadata, env.Meta)
 		if meta := buildMeta(rawMeta, env.Count, reqMeta, verRes); meta != nil {
 			if mb, err := json.Marshal(meta); err == nil {
 				metaBytes = mb
 			}
 		}
 	} else {
-		// Fall back: bare array or any other JSON value.
-		dataBytes = data
-		if meta := buildMeta(nil, nil, reqMeta, verRes); meta != nil {
+		// Fall back: unwrapped JSON object (possibly carrying top-level meta/metadata)
+		// or bare array / scalar value.
+		cleanedData, extractedMeta := stripTopLevelMeta(data)
+		dataBytes = cleanedData
+		if meta := buildMeta(extractedMeta, env.Count, reqMeta, verRes); meta != nil {
 			if mb, err := json.Marshal(meta); err == nil {
 				metaBytes = mb
 			}
@@ -957,6 +960,61 @@ func wrapSuccessEnvelope(data []byte, reqMeta *api.RequestMeta, verRes *output.V
 	}
 	b.WriteByte('}')
 	return b.Bytes(), true
+}
+
+// mergeRawMetaObjects combines two optional JSON object blocks (e.g. metadata
+// and meta) so keys in override take precedence over base.
+func mergeRawMetaObjects(base, override json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(base)) == 0 {
+		return override
+	}
+	if len(bytes.TrimSpace(override)) == 0 {
+		return base
+	}
+	merged := map[string]interface{}{}
+	_ = json.Unmarshal(base, &merged)
+	var over map[string]interface{}
+	if json.Unmarshal(override, &over) == nil {
+		for k, v := range over {
+			merged[k] = v
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(merged)
+	if err != nil {
+		return override
+	}
+	return b
+}
+
+// stripTopLevelMeta extracts top-level "meta"/"metadata" blocks from an
+// unwrapped JSON object (such as options flow `{summary, buckets, metadata}`)
+// and returns the object without those keys so meta is hoisted into the
+// envelope rather than duplicated inside `.data`.
+func stripTopLevelMeta(raw []byte) ([]byte, json.RawMessage) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return raw, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return raw, nil
+	}
+	metaRaw, hasMeta := obj["meta"]
+	metadataRaw, hasMetadata := obj["metadata"]
+	if !hasMeta && !hasMetadata {
+		return raw, nil
+	}
+	combined := mergeRawMetaObjects(metadataRaw, metaRaw)
+	delete(obj, "meta")
+	delete(obj, "metadata")
+	cleaned, err := json.Marshal(obj)
+	if err != nil {
+		return raw, combined
+	}
+	return cleaned, combined
 }
 
 // buildMeta normalises the meta block. Merges four sources:

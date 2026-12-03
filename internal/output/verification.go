@@ -12,7 +12,8 @@ import (
 // an API response's meta.verification (or metadata.verification) block.
 type VerificationResult struct {
 	// Data is the possibly modified raw JSON response. When verifiedOnly is true
-	// and unverified fields exist, those keys are recursively stripped from `.data`.
+	// and unverified fields exist, those keys are recursively stripped from `.data`
+	// (or unwrapped top-level payload keys).
 	Data []byte
 
 	// Verification maps metric field name -> verified bool. Any internal IDs
@@ -28,13 +29,19 @@ type VerificationResult struct {
 	UnverifiedFields []string
 }
 
-// ApplyVerification inspects meta.verification (or metadata.verification) on raw
-// JSON bytes, sanitizes the map to strictly field -> bool (removing any internal
-// metric/conflict identifiers), and when verifiedOnly is true recursively strips
-// unverified field keys from `.data`.
-//
-// If raw has no verification metadata or is not a JSON object, it returns raw
-// unchanged with empty maps/slices.
+var envelopeReservedKeys = map[string]bool{
+	"meta":        true,
+	"metadata":    true,
+	"success":     true,
+	"count":       true,
+	"next_cursor": true,
+}
+
+// ApplyVerification inspects meta.verification / metadata.verification (both at
+// top level and nested inside a JSON object `.data`), scrubs any private
+// metadata keys, sanitizes verification strictly to field -> bool, hoists
+// verification into top-level `meta`, and when verifiedOnly is true recursively
+// strips unverified field keys from the data payload.
 func ApplyVerification(raw []byte, verifiedOnly bool) VerificationResult {
 	res := VerificationResult{Data: raw}
 	trimmed := bytes.TrimSpace(raw)
@@ -47,73 +54,173 @@ func ApplyVerification(raw []byte, verifiedOnly bool) VerificationResult {
 		return res
 	}
 
-	metaKey := ""
-	var metaRaw json.RawMessage
-	if m, ok := top["meta"]; ok && len(bytes.TrimSpace(m)) > 0 {
-		metaKey = "meta"
-		metaRaw = m
-	} else if m, ok := top["metadata"]; ok && len(bytes.TrimSpace(m)) > 0 {
-		metaKey = "metadata"
-		metaRaw = m
-	}
-	if metaKey == "" {
-		return res
+	modified := false
+	var sanitized map[string]bool
+
+	// Helper to inspect and scrub a meta/metadata JSON object map.
+	scrubAndExtract := func(rawObj json.RawMessage) (map[string]json.RawMessage, map[string]bool, bool) {
+		var m map[string]json.RawMessage
+		if len(bytes.TrimSpace(rawObj)) == 0 || json.Unmarshal(rawObj, &m) != nil || m == nil {
+			return nil, nil, false
+		}
+		changed := false
+		for k := range m {
+			if isPrivateMetaKey(k) {
+				delete(m, k)
+				changed = true
+			}
+		}
+		var ver map[string]bool
+		if verRaw, ok := m["verification"]; ok {
+			ver = sanitizeVerificationMap(verRaw)
+			if len(ver) == 0 {
+				delete(m, "verification")
+				changed = true
+			} else if cleanVer, err := json.Marshal(ver); err == nil {
+				if !bytes.Equal(bytes.TrimSpace(verRaw), cleanVer) {
+					m["verification"] = cleanVer
+					changed = true
+				}
+			}
+		}
+		return m, ver, changed
 	}
 
-	var metaMap map[string]json.RawMessage
-	if err := json.Unmarshal(metaRaw, &metaMap); err != nil {
-		return res
-	}
-
-	verRaw, hasVer := metaMap["verification"]
-	if !hasVer || len(bytes.TrimSpace(verRaw)) == 0 {
-		return res
-	}
-
-	sanitized := sanitizeVerificationMap(verRaw)
-	if len(sanitized) == 0 {
-		return res
-	}
-	res.Verification = sanitized
-
-	dropSet := make(map[string]bool)
-	var unverified []string
-	for field, ok := range sanitized {
-		if !ok {
-			unverified = append(unverified, field)
-			dropSet[field] = true
+	// 1. Scrub top-level "meta" and "metadata" (both may coexist).
+	var topMeta map[string]json.RawMessage
+	if m, ver, ch := scrubAndExtract(top["meta"]); m != nil {
+		topMeta = m
+		if ch {
+			modified = true
+		}
+		if len(ver) > 0 {
+			sanitized = ver
 		}
 	}
-	sort.Strings(unverified)
-	res.UnverifiedFields = unverified
-
-	// Rewrite meta.verification to the strictly sanitized field -> bool map and
-	// remove any internal definition/conflict keys from meta.
-	if cleanVer, err := json.Marshal(sanitized); err == nil {
-		metaMap["verification"] = cleanVer
-	}
-	for k := range metaMap {
-		if isPrivateMetaKey(k) {
-			delete(metaMap, k)
+	var topMetadata map[string]json.RawMessage
+	if m, ver, ch := scrubAndExtract(top["metadata"]); m != nil {
+		topMetadata = m
+		if ch {
+			modified = true
+		}
+		if len(sanitized) == 0 && len(ver) > 0 {
+			sanitized = ver
+		}
+		// If we found verification in metadata, hoist it to top-level meta later
+		// and avoid leaving raw/duplicate metadata.verification behind when meta exists.
+		if ch {
+			if clean, err := json.Marshal(m); err == nil {
+				top["metadata"] = clean
+			}
 		}
 	}
 
-	if verifiedOnly && len(unverified) > 0 {
-		res.WithheldFields = append([]string(nil), unverified...)
-		if wfBytes, err := json.Marshal(res.WithheldFields); err == nil {
-			metaMap["withheld_fields"] = wfBytes
-		}
-		if dataRaw, ok := top["data"]; ok && len(bytes.TrimSpace(dataRaw)) > 0 {
-			top["data"] = stripKeysRaw(dataRaw, dropSet)
+	// 2. Inspect nested data.meta / data.metadata when top["data"] is a JSON object
+	// (e.g. endpoints returning {"data": {"summary": ..., "meta": {"verification": ...}}}).
+	if dataRaw, hasData := top["data"]; hasData {
+		dTrim := bytes.TrimSpace(dataRaw)
+		if len(dTrim) > 0 && dTrim[0] == '{' {
+			var dataObj map[string]json.RawMessage
+			if json.Unmarshal(dTrim, &dataObj) == nil && dataObj != nil {
+				dataChanged := false
+				for _, nestedKey := range []string{"meta", "metadata"} {
+					if nestedRaw, ok := dataObj[nestedKey]; ok {
+						nm, nver, nch := scrubAndExtract(nestedRaw)
+						if nm != nil {
+							if len(sanitized) == 0 && len(nver) > 0 {
+								sanitized = nver
+							}
+							if len(nver) > 0 {
+								// Hoisted to top-level meta; remove nested verification duplicate.
+								delete(nm, "verification")
+								nch = true
+							}
+							if nch {
+								dataChanged = true
+								if len(nm) == 0 {
+									delete(dataObj, nestedKey)
+								} else if cleanNM, err := json.Marshal(nm); err == nil {
+									dataObj[nestedKey] = cleanNM
+								}
+							}
+						}
+					}
+				}
+				if dataChanged {
+					if cleanData, err := json.Marshal(dataObj); err == nil {
+						top["data"] = cleanData
+						modified = true
+					}
+				}
+			}
 		}
 	}
 
-	if cleanMeta, err := json.Marshal(metaMap); err == nil {
-		top[metaKey] = cleanMeta
+	if len(sanitized) > 0 {
+		res.Verification = sanitized
+		if topMeta == nil {
+			topMeta = map[string]json.RawMessage{}
+		}
+		if cleanVer, err := json.Marshal(sanitized); err == nil {
+			topMeta["verification"] = cleanVer
+			modified = true
+		}
+		if topMetadata != nil {
+			delete(topMetadata, "verification")
+			if len(topMetadata) == 0 {
+				delete(top, "metadata")
+			} else if cleanMD, err := json.Marshal(topMetadata); err == nil {
+				top["metadata"] = cleanMD
+			}
+		}
+
+		dropSet := make(map[string]bool)
+		var unverified []string
+		for field, ok := range sanitized {
+			if !ok {
+				unverified = append(unverified, field)
+				dropSet[field] = true
+			}
+		}
+		sort.Strings(unverified)
+		res.UnverifiedFields = unverified
+
+		if verifiedOnly && len(unverified) > 0 {
+			res.WithheldFields = append([]string(nil), unverified...)
+			if wfBytes, err := json.Marshal(res.WithheldFields); err == nil {
+				topMeta["withheld_fields"] = wfBytes
+			}
+			if dataRaw, hasData := top["data"]; hasData && len(bytes.TrimSpace(dataRaw)) > 0 {
+				top["data"] = stripKeysRaw(dataRaw, dropSet)
+			} else {
+				// Unwrapped object shape (e.g. options flow: {summary, buckets, notable_trades, metadata})
+				for k, v := range top {
+					if envelopeReservedKeys[k] {
+						continue
+					}
+					if dropSet[k] {
+						delete(top, k)
+						continue
+					}
+					top[k] = stripKeysRaw(v, dropSet)
+				}
+			}
+			modified = true
+		}
 	}
 
-	if updated, err := json.Marshal(top); err == nil {
-		res.Data = updated
+	if topMeta != nil && modified {
+		if len(topMeta) == 0 {
+			delete(top, "meta")
+		} else if cleanMeta, err := json.Marshal(topMeta); err == nil {
+			top["meta"] = cleanMeta
+		}
+	}
+
+	if modified {
+		if updated, err := json.Marshal(top); err == nil {
+			res.Data = updated
+		}
 	}
 	return res
 }
@@ -142,8 +249,8 @@ func SanitizeMetaMap(meta map[string]interface{}) {
 }
 
 // sanitizeVerificationMap parses upstream verification payloads into strictly
-// field -> bool, stripping any internal IDs (metric:..., conflict:...) or
-// extra descriptor fields.
+// field -> bool, stripping any internal IDs (metric:..., conflict:..., issue:...)
+// or extra descriptor fields.
 func sanitizeVerificationMap(raw json.RawMessage) map[string]bool {
 	var entries map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &entries); err != nil {
@@ -180,7 +287,7 @@ func isPrivateIdentifier(s string) bool {
 	if strings.Contains(low, "ontology") {
 		return true
 	}
-	if strings.HasPrefix(low, "metric:") || strings.HasPrefix(low, "conflict:") {
+	if strings.HasPrefix(low, "metric:") || strings.HasPrefix(low, "conflict:") || strings.HasPrefix(low, "issue:") {
 		return true
 	}
 	return false

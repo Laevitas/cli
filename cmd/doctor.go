@@ -141,7 +141,10 @@ Run with --quiet to print only the failures (useful in CI). Use
 
 		// Exit non-zero only on real failures. Skipped is OK; warn is OK.
 		if report.Summary.Fail > 0 {
-			os.Exit(1)
+			if !cmdutil.InteractiveMode {
+				os.Exit(1)
+			}
+			return cmdutil.MarkPrinted(fmt.Errorf("doctor reported %d failing check(s)", report.Summary.Fail))
 		}
 		return nil
 	},
@@ -449,8 +452,12 @@ func checkAPIKeyValid(cfg *config.Config, presenceStatus checkStatus) doctorChec
 		// Distinguish auth failures from network/server hiccups.
 		msg := err.Error()
 		remediation := ""
-		if strings.Contains(msg, "401") || strings.Contains(strings.ToLower(msg), "unauthor") {
-			remediation = "rotate or refresh: laevitas config set api_key <new-key>"
+		if strings.Contains(msg, "401") || strings.Contains(msg, "403") || strings.Contains(strings.ToLower(msg), "unauthor") || strings.Contains(strings.ToLower(msg), "internal service") {
+			if cfg.InternalToken != "" {
+				remediation = "verify LAEVITAS_INTERNAL_TOKEN and --base-url / LAEVITAS_API_BASE_URL (must target an internal cluster or loopback host)"
+			} else {
+				remediation = "rotate or refresh: laevitas config set api_key <new-key>"
+			}
 		}
 		return doctorCheck{
 			Name:        "api_key_valid",
@@ -474,6 +481,13 @@ func checkWSGateway(cfg *config.Config, presenceStatus checkStatus) doctorCheck 
 			Name:   "ws_gateway",
 			Status: statusSkip,
 			Detail: "skipped (no API key configured)",
+		}
+	}
+	if cfg != nil && cfg.InternalToken != "" && cfg.APIKey == "" {
+		return doctorCheck{
+			Name:   "ws_gateway",
+			Status: statusSkip,
+			Detail: "skipped (internal-token mode covers REST only; WebSocket gateway requires an API key)",
 		}
 	}
 	// Skipping the actual WebSocket dial in v0.9.0 — wsclient.Dial

@@ -6,8 +6,10 @@ Three flag families — time-series, catalog, snapshot — plus the market/margi
 
 | Flag | Values | Description |
 |------|--------|-------------|
-| `-o` | `auto`, `json`, `table`, `csv` | Output format (use `json` for parsing) |
+| `-o` | `auto`, `json`, `table`, `csv` | Output format (use `json` for parsing; defaults to `json` when `LAEVITAS_AGENT=1`) |
 | `--exchange` | market-dependent | Exchange filter or override |
+| `--base-url` | URL | Override API base URL (overrides `LAEVITAS_BASE_URL` / `LAEVITAS_API_BASE_URL`) |
+| `--verified-only` | boolean | Withhold unverified metric fields from output (default true when `LAEVITAS_AGENT=1`) |
 | `--no-chart` | boolean | Disable inline charts in table output |
 | `--wide` | boolean | Disable table column truncation |
 | `--width` | integer | Override table width |
@@ -52,13 +54,15 @@ Apply to `ohlcvt`, `oi`, `carry`, `trades`, `volume`, `level1`, `orderbook`, `ti
 
 | Flag | Values | Description |
 |------|--------|-------------|
-| `--currency` | `BTC`, `ETH` | Base currency filter |
+| `--currency` | `BTC`, `ETH` | Base currency filter (on `options snapshot`, required unless `--instrument` is set) |
+| `--instrument` | canonical symbol | Single-instrument filter for live mark, IV, Greeks, and OI (`options`, `futures`, `perps`, `spot` snapshots) |
 | `--quote-currency` | `USDT`, `USDC`, `USD` | Quote currency (spot only) |
 | `--date` | ISO 8601 | Snapshot timestamp (defaults to now) |
 
 ```bash
-laevitas futures snapshot --currency BTC -n 3            # ✗ unknown flag
-laevitas futures snapshot --currency BTC -o json | jq '.data[:3]'   # ✓ trim downstream
+laevitas futures snapshot --currency BTC -n 3                         # ✗ unknown flag
+laevitas options snapshot --instrument BTC-27MAR26-100000-C -o json   # ✓ single-instrument snapshot
+laevitas futures snapshot --currency BTC -o json | jq '.data[:3]'     # ✓ trim downstream
 ```
 
 ## Market-type tokens

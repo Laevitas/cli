@@ -159,7 +159,7 @@ var showCmd = &cobra.Command{
 			}
 			token := internalConfig.LoadCreditToken()
 			if token != "" {
-				fmt.Printf("x402 Token: %s...%s\n", token[:10], token[len(token)-6:])
+				fmt.Printf("x402 Token: %s\n", internalConfig.MaskKey(token))
 			} else {
 				fmt.Printf("x402 Token: (none)\n")
 			}

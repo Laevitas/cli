@@ -186,4 +186,100 @@ func TestBuildURLNewBenchmarkParams(t *testing.T) {
 			t.Fatalf("URL %q missing %q", u, want)
 		}
 	}
+
+	gexProfileURL := c.buildURL(OptionsGEXProfile, &RequestParams{
+		Currency:        "BTC",
+		ProfileGroup:    "aggregate",
+		IncludeExpiries: true,
+	})
+	if !strings.Contains(gexProfileURL, "profile_group=aggregate") || !strings.Contains(gexProfileURL, "include_expiries=true") {
+		t.Fatalf("unexpected GEX profile URL: %q", gexProfileURL)
+	}
+}
+
+func TestInternalTokenHostAllowlistFailClosed(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+	allowed := []string{
+		"http://svc-apiv2.prod.svc.cluster.local:8080",
+		"http://svc-apiv2-dev.dev.svc.cluster.local:8080",
+		"http://custom.ns.svc.cluster.local",
+		"http://localhost:8080",
+		"http://127.0.0.1:9000",
+		"http://[::1]:8080",
+	}
+	for _, u := range allowed {
+		if !isAllowedInternalHost(u) {
+			t.Fatalf("expected %q to be allowlisted", u)
+		}
+	}
+
+	disallowed := []string{
+		"https://apiv2.laevitas.ch",
+		"https://evil.example",
+		"https://svc.cluster.local",
+		"http://evil.svc.cluster.local.attacker.com",
+		"",
+	}
+	for _, u := range disallowed {
+		if isAllowedInternalHost(u) {
+			t.Fatalf("expected %q to be refused", u)
+		}
+	}
+
+	client := NewClient(&config.Config{
+		BaseURL:       "https://apiv2.laevitas.ch",
+		InternalToken: "cluster-secret-do-not-leak",
+		APIKey:        "customer-key-must-not-fallback",
+	})
+	_, err := client.Get("/api/v1/health", nil)
+	if err == nil {
+		t.Fatal("expected non-internal host to be refused fail-closed")
+	}
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 *APIError, got %T: %v", err, err)
+	}
+}
+
+func TestInternalTokenRedactedInVerboseResponseBodyAndSkipsCreditCache(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	secret := "echoed-internal-secret-98765"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Credit-Token", "should-not-be-cached")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"echo":"` + secret + `"}`))
+	}))
+	defer server.Close()
+
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe
+	defer func() { os.Stderr = origStderr }()
+
+	client := NewClient(&config.Config{
+		BaseURL:       server.URL,
+		InternalToken: secret,
+	})
+	client.Verbose = true
+	_, reqErr := client.Get("/api/v1/health", nil)
+
+	_ = wPipe.Close()
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, rPipe)
+	_ = rPipe.Close()
+
+	if reqErr != nil {
+		t.Fatalf("Get failed: %v", reqErr)
+	}
+	if strings.Contains(buf.String(), secret) {
+		t.Fatalf("verbose response body leaked internal token:\n%s", buf.String())
+	}
+	if client.creditToken != "" {
+		t.Fatalf("creditToken should remain empty in internal-token mode, got %q", client.creditToken)
+	}
 }

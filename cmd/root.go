@@ -97,8 +97,12 @@ WebSocket protocol:  https://apiv2.laevitas.ch/websocket/`,
 		// `--exchange ""` as "user explicitly asked to clear it" — the
 		// previous code dropped that case silently which made it
 		// impossible to scope a query across all venues from the CLI.
-		if cmd.Flags().Changed("exchange") || os.Getenv("LAEVITAS_EXCHANGE") != "" {
+		if cmd.Flags().Changed("exchange") {
 			cmdutil.Exchange = exchange
+			cmdutil.ExchangeExplicit = true
+		} else if envEx := os.Getenv("LAEVITAS_EXCHANGE"); envEx != "" {
+			exchange = envEx
+			cmdutil.Exchange = envEx
 			cmdutil.ExchangeExplicit = true
 		}
 
@@ -237,7 +241,8 @@ func Execute() error {
 
 // shouldEmitJSONError decides whether top-level Cobra/CLI errors should be
 // emitted as a JSON error envelope on stdout — even when flag parsing failed
-// before PersistentPreRunE ran.
+// before PersistentPreRunE ran. Precedence matches EffectiveOutputFormat():
+// explicit -o/--output flag > LAEVITAS_OUTPUT > LAEVITAS_AGENT > auto/TTY.
 func shouldEmitJSONError(args []string) bool {
 	if explicit, val := scanOutputFlag(args); explicit {
 		switch strings.ToLower(val) {
@@ -246,14 +251,11 @@ func shouldEmitJSONError(args []string) bool {
 		case "table", "csv":
 			return false
 		case "auto":
-			return cmdutil.AgentMode() || !term.IsTerminal(int(os.Stdout.Fd()))
+			return !term.IsTerminal(int(os.Stdout.Fd()))
 		default:
 			// Invalid -o value: emit JSON in agent mode or non-TTY.
 			return cmdutil.AgentMode() || !term.IsTerminal(int(os.Stdout.Fd()))
 		}
-	}
-	if cmdutil.AgentMode() {
-		return true
 	}
 	if envOut := strings.ToLower(strings.TrimSpace(os.Getenv("LAEVITAS_OUTPUT"))); envOut != "" {
 		switch envOut {
@@ -261,7 +263,12 @@ func shouldEmitJSONError(args []string) bool {
 			return true
 		case "table", "csv":
 			return false
+		case "auto":
+			return !term.IsTerminal(int(os.Stdout.Fd()))
 		}
+	}
+	if cmdutil.AgentMode() {
+		return true
 	}
 	return output.Resolve(cmdutil.EffectiveOutputFormat()) == output.FormatJSON
 }
@@ -283,6 +290,9 @@ func scanOutputFlag(args []string) (bool, string) {
 		}
 		if strings.HasPrefix(a, "-o=") {
 			return true, strings.TrimPrefix(a, "-o=")
+		}
+		if strings.HasPrefix(a, "-o") && len(a) > 2 {
+			return true, a[2:]
 		}
 	}
 	return false, ""

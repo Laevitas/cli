@@ -17,8 +17,8 @@ var GEXCmd = &cobra.Command{
 Examples:
   laevitas options gex catalog
   laevitas options gex latest --currency BTC
-  laevitas options gex strikes --currency BTC --expiry {{MAT}}
-  laevitas options gex profile --currency BTC
+  laevitas options gex strikes --currency BTC --expiry {{MAT}} --contribution-basis weighted
+  laevitas options gex profile --currency BTC --profile-group aggregate
   laevitas options gex term-structure --currency BTC
   laevitas options gex history --currency BTC -p 7d`,
 	Args: cobra.NoArgs,
@@ -52,14 +52,14 @@ var gexCatalogCmd = &cobra.Command{
 var gexLatestFlags struct {
 	Currency string
 	Date     string
-	Expiry   string
+	Limit    int
 }
 
 var gexLatestCmd = &cobra.Command{
 	Use:   "latest",
 	Short: "Latest aggregate dealer GEX, gamma flip level, and net exposure summary",
 	Example: `  laevitas options gex latest --currency BTC
-  laevitas options gex latest --currency ETH --expiry {{MAT}}
+  laevitas options gex latest --currency ETH -n 10
   laevitas options gex latest --currency BTC --date 2026-04-25T12:00:00Z`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
@@ -67,7 +67,7 @@ var gexLatestCmd = &cobra.Command{
 			Exchange: cmdutil.Exchange,
 			Currency: gexLatestFlags.Currency,
 			Date:     gexLatestFlags.Date,
-			Expiry:   gexLatestFlags.Expiry,
+			Limit:    gexLatestFlags.Limit,
 		}
 		cmdutil.RunAndPrint(client, api.OptionsGEXLatest, params)
 	},
@@ -75,19 +75,17 @@ var gexLatestCmd = &cobra.Command{
 
 var gexHistoryFlags struct {
 	cmdutil.CommonFlags
-	Expiry string
 }
 
 var gexHistoryCmd = &cobra.Command{
 	Use:   "history",
 	Short: "Historical time-series of dealer GEX and gamma flip levels",
 	Example: `  laevitas options gex history --currency BTC -p 7d
-  laevitas options gex history --currency ETH --expiry {{MAT}} -p 30d --sort-dir ASC`,
+  laevitas options gex history --currency ETH -p 30d --sort-dir ASC`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := gexHistoryFlags.CommonFlags.ToParams()
 		params.Exchange = cmdutil.Exchange
-		params.Expiry = gexHistoryFlags.Expiry
 		cmdutil.RunAndPrint(client, api.OptionsGEXHistory, params)
 	},
 }
@@ -100,7 +98,9 @@ var gexStrikesFlags struct {
 	StrikeMax          float64
 	ContributionBasis  string
 	MinAbsContribution float64
+	IncludeExpiries    bool
 	Limit              int
+	Cursor             string
 	SortDir            string
 }
 
@@ -109,7 +109,7 @@ var gexStrikesCmd = &cobra.Command{
 	Short: "Dealer GEX breakdown by strike (call/put walls and pin levels)",
 	Example: `  laevitas options gex strikes --currency BTC
   laevitas options gex strikes --currency BTC --expiry {{MAT}} --strike-min 70000 --strike-max 120000
-  laevitas options gex strikes --currency BTC --min-abs-contribution 1000000 -n 25`,
+  laevitas options gex strikes --currency BTC --contribution-basis weighted --include-expiries -n 25`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
 		params := &api.RequestParams{
@@ -121,7 +121,9 @@ var gexStrikesCmd = &cobra.Command{
 			StrikeMax:          gexStrikesFlags.StrikeMax,
 			ContributionBasis:  gexStrikesFlags.ContributionBasis,
 			MinAbsContribution: gexStrikesFlags.MinAbsContribution,
+			IncludeExpiries:    gexStrikesFlags.IncludeExpiries,
 			Limit:              gexStrikesFlags.Limit,
+			Cursor:             gexStrikesFlags.Cursor,
 			SortDir:            gexStrikesFlags.SortDir,
 		}
 		cmdutil.RunAndPrint(client, api.OptionsGEXStrikes, params)
@@ -157,33 +159,38 @@ var gexTermStructureCmd = &cobra.Command{
 }
 
 var gexProfileFlags struct {
-	Currency           string
-	Date               string
-	Expiry             string
-	StrikeMin          float64
-	StrikeMax          float64
-	ContributionBasis  string
-	MinAbsContribution float64
-	Limit              int
+	Currency     string
+	Date         string
+	ProfileGroup string
+	ExpiryAlias  string
+	StrikeMin    float64
+	StrikeMax    float64
+	Limit        int
+	Cursor       string
+	SortDir      string
 }
 
 var gexProfileCmd = &cobra.Command{
 	Use:   "profile",
 	Short: "Dealer GEX spot-price profile and zero-gamma / gamma flip curve",
 	Example: `  laevitas options gex profile --currency BTC
-  laevitas options gex profile --currency BTC --expiry {{MAT}}`,
+  laevitas options gex profile --currency BTC --profile-group aggregate`,
 	Run: func(cmd *cobra.Command, args []string) {
 		client, _ := cmdutil.MustClient()
+		profileGroup := gexProfileFlags.ProfileGroup
+		if profileGroup == "" {
+			profileGroup = gexProfileFlags.ExpiryAlias
+		}
 		params := &api.RequestParams{
-			Exchange:           cmdutil.Exchange,
-			Currency:           gexProfileFlags.Currency,
-			Date:               gexProfileFlags.Date,
-			Expiry:             gexProfileFlags.Expiry,
-			StrikeMin:          gexProfileFlags.StrikeMin,
-			StrikeMax:          gexProfileFlags.StrikeMax,
-			ContributionBasis:  gexProfileFlags.ContributionBasis,
-			MinAbsContribution: gexProfileFlags.MinAbsContribution,
-			Limit:              gexProfileFlags.Limit,
+			Exchange:     cmdutil.Exchange,
+			Currency:     gexProfileFlags.Currency,
+			Date:         gexProfileFlags.Date,
+			ProfileGroup: profileGroup,
+			StrikeMin:    gexProfileFlags.StrikeMin,
+			StrikeMax:    gexProfileFlags.StrikeMax,
+			Limit:        gexProfileFlags.Limit,
+			Cursor:       gexProfileFlags.Cursor,
+			SortDir:      gexProfileFlags.SortDir,
 		}
 		cmdutil.RunAndPrint(client, api.OptionsGEXProfile, params)
 	},
@@ -194,11 +201,10 @@ func initGEX() {
 
 	gexLatestCmd.Flags().StringVar(&gexLatestFlags.Currency, "currency", "", "Base currency (required, e.g. BTC, ETH)")
 	gexLatestCmd.Flags().StringVar(&gexLatestFlags.Date, "date", "", "Snapshot datetime (ISO 8601)")
-	gexLatestCmd.Flags().StringVar(&gexLatestFlags.Expiry, "expiry", "", "Filter by expiry (e.g. "+cmdutil.ExampleMaturity()+")")
+	gexLatestCmd.Flags().IntVarP(&gexLatestFlags.Limit, "limit", "n", 0, "Max records to return")
 	_ = gexLatestCmd.MarkFlagRequired("currency")
 
 	cmdutil.AddCommonFlags(gexHistoryCmd, &gexHistoryFlags.CommonFlags)
-	gexHistoryCmd.Flags().StringVar(&gexHistoryFlags.Expiry, "expiry", "", "Filter by expiry (e.g. "+cmdutil.ExampleMaturity()+")")
 	_ = gexHistoryCmd.MarkFlagRequired("currency")
 
 	gexStrikesCmd.Flags().StringVar(&gexStrikesFlags.Currency, "currency", "", "Base currency (required, e.g. BTC, ETH)")
@@ -206,9 +212,11 @@ func initGEX() {
 	gexStrikesCmd.Flags().StringVar(&gexStrikesFlags.Expiry, "expiry", "", "Filter by expiry (e.g. "+cmdutil.ExampleMaturity()+")")
 	gexStrikesCmd.Flags().Float64Var(&gexStrikesFlags.StrikeMin, "strike-min", 0, "Min strike price")
 	gexStrikesCmd.Flags().Float64Var(&gexStrikesFlags.StrikeMax, "strike-max", 0, "Max strike price")
-	gexStrikesCmd.Flags().StringVar(&gexStrikesFlags.ContributionBasis, "contribution-basis", "", "Contribution basis (e.g. usd, coin)")
+	gexStrikesCmd.Flags().StringVar(&gexStrikesFlags.ContributionBasis, "contribution-basis", "", "Contribution basis: weighted, raw")
 	gexStrikesCmd.Flags().Float64Var(&gexStrikesFlags.MinAbsContribution, "min-abs-contribution", 0, "Minimum absolute GEX contribution threshold")
+	gexStrikesCmd.Flags().BoolVar(&gexStrikesFlags.IncludeExpiries, "include-expiries", false, "Include per-expiry breakdown per strike")
 	gexStrikesCmd.Flags().IntVarP(&gexStrikesFlags.Limit, "limit", "n", 0, "Max strikes to return")
+	gexStrikesCmd.Flags().StringVar(&gexStrikesFlags.Cursor, "cursor", "", "Pagination cursor from previous response")
 	gexStrikesCmd.Flags().StringVar(&gexStrikesFlags.SortDir, "sort-dir", "", "Sort direction: ASC or DESC")
 	_ = gexStrikesCmd.MarkFlagRequired("currency")
 
@@ -221,12 +229,14 @@ func initGEX() {
 
 	gexProfileCmd.Flags().StringVar(&gexProfileFlags.Currency, "currency", "", "Base currency (required, e.g. BTC, ETH)")
 	gexProfileCmd.Flags().StringVar(&gexProfileFlags.Date, "date", "", "Snapshot datetime (ISO 8601)")
-	gexProfileCmd.Flags().StringVar(&gexProfileFlags.Expiry, "expiry", "", "Filter by expiry (e.g. "+cmdutil.ExampleMaturity()+")")
-	gexProfileCmd.Flags().Float64Var(&gexProfileFlags.StrikeMin, "strike-min", 0, "Min strike price")
-	gexProfileCmd.Flags().Float64Var(&gexProfileFlags.StrikeMax, "strike-max", 0, "Max strike price")
-	gexProfileCmd.Flags().StringVar(&gexProfileFlags.ContributionBasis, "contribution-basis", "", "Contribution basis (e.g. usd, coin)")
-	gexProfileCmd.Flags().Float64Var(&gexProfileFlags.MinAbsContribution, "min-abs-contribution", 0, "Minimum absolute GEX contribution threshold")
+	gexProfileCmd.Flags().StringVar(&gexProfileFlags.ProfileGroup, "profile-group", "", "Profile group filter (e.g. aggregate or an expiry bucket)")
+	gexProfileCmd.Flags().StringVar(&gexProfileFlags.ExpiryAlias, "expiry", "", "Alias for --profile-group")
+	_ = gexProfileCmd.Flags().MarkHidden("expiry")
+	gexProfileCmd.Flags().Float64Var(&gexProfileFlags.StrikeMin, "strike-min", 0, "Min spot/strike level")
+	gexProfileCmd.Flags().Float64Var(&gexProfileFlags.StrikeMax, "strike-max", 0, "Max spot/strike level")
 	gexProfileCmd.Flags().IntVarP(&gexProfileFlags.Limit, "limit", "n", 0, "Max profile points to return")
+	gexProfileCmd.Flags().StringVar(&gexProfileFlags.Cursor, "cursor", "", "Pagination cursor from previous response")
+	gexProfileCmd.Flags().StringVar(&gexProfileFlags.SortDir, "sort-dir", "", "Sort direction: ASC or DESC")
 	_ = gexProfileCmd.MarkFlagRequired("currency")
 
 	GEXCmd.AddCommand(gexCatalogCmd)

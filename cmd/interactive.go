@@ -12,6 +12,7 @@ import (
 
 	"github.com/briandowns/spinner"
 	"github.com/chzyer/readline"
+	"github.com/spf13/pflag"
 
 	"github.com/laevitas/cli/internal/api"
 	"github.com/laevitas/cli/internal/cmdutil"
@@ -53,8 +54,7 @@ func runInteractive() error {
 	// Load config and create a persistent API client
 	cfg, err := cmdutil.LoadConfig()
 	if err != nil {
-		output.Errorf("Loading config: %s", err)
-		return err
+		return fmt.Errorf("loading config: %w", err)
 	}
 
 	// If no API key, wallet key, or internal token, run inline onboarding before entering the REPL
@@ -81,18 +81,15 @@ func runInteractive() error {
 		fmt.Print("  Paste your API key: ")
 		key, readErr := reader.ReadString('\n')
 		if readErr != nil {
-			output.Errorf("Reading input: %s", readErr)
-			return readErr
+			return fmt.Errorf("reading input: %w", readErr)
 		}
 		key = strings.TrimSpace(key)
 		if key == "" {
-			output.Errorf("No API key provided.")
 			return fmt.Errorf("no API key configured")
 		}
 		cfg.APIKey = key
 		if saveErr := config.Save(cfg); saveErr != nil {
-			output.Errorf("Saving config: %s", saveErr)
-			return saveErr
+			return fmt.Errorf("saving config: %w", saveErr)
 		}
 		output.Successf("API key saved to ~/.config/laevitas/config.json")
 		fmt.Println()
@@ -381,17 +378,22 @@ func resetFlags() {
 	widthOverride = 0
 	cmdutil.OutputFormat = "auto"
 	cmdutil.OutputExplicit = false
+	cmdutil.Exchange = ""
+	cmdutil.ExchangeExplicit = false
 	cmdutil.BaseURL = ""
 	cmdutil.VerifiedOnly = false
 	cmdutil.VerifiedOnlyExplicit = false
-	rootCmd.PersistentFlags().Set("output", "auto")
-	rootCmd.PersistentFlags().Set("exchange", "")
-	rootCmd.PersistentFlags().Set("base-url", "")
-	rootCmd.PersistentFlags().Set("verified-only", "false")
-	rootCmd.PersistentFlags().Set("verbose", "false")
-	rootCmd.PersistentFlags().Set("no-chart", "false")
-	rootCmd.PersistentFlags().Set("wide", "false")
-	rootCmd.PersistentFlags().Set("width", "0")
+	_ = rootCmd.PersistentFlags().Set("output", "auto")
+	_ = rootCmd.PersistentFlags().Set("exchange", "")
+	_ = rootCmd.PersistentFlags().Set("base-url", "")
+	_ = rootCmd.PersistentFlags().Set("verified-only", "false")
+	_ = rootCmd.PersistentFlags().Set("verbose", "false")
+	_ = rootCmd.PersistentFlags().Set("no-chart", "false")
+	_ = rootCmd.PersistentFlags().Set("wide", "false")
+	_ = rootCmd.PersistentFlags().Set("width", "0")
+	rootCmd.PersistentFlags().VisitAll(func(f *pflag.Flag) {
+		f.Changed = false
+	})
 	output.WidthOverride = -1
 }
 
