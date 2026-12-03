@@ -144,6 +144,13 @@ func TestOAuthErrorsNeverFallbackToX402(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired} {
 		dataCalls := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Payment-Signature") != "" || r.Header.Get("X-Payment") != "" {
+				t.Errorf("status %d: x402 payment header leaked in OAuth mode", status)
+			}
+			if r.URL.Path == "/.well-known/oauth-authorization-server" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			if r.URL.Path == "/oauth/token" {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
