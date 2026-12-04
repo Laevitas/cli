@@ -1,5 +1,5 @@
 import { agentRequest, connectWallet, discoverWallets } from './wallet.js';
-import { extractFlagValue, parseCommand, safeOutput, validateArgs } from './commands.js';
+import { commandTimeoutMs, extractFlagValue, parseCommand, safeOutput, validateArgs } from './commands.js';
 import {
   backendOriginForAPI,
   canonicalOrigin,
@@ -77,7 +77,10 @@ function clearOAuthState(message = '', terminateWorker = true) {
   clearTimeout(oauthExpiryTimer); oauthExpiryTimer = null;
   oauthSession = null;
   clearOAuthSession(sessionStorage);
-  if (terminateWorker) { worker?.terminate(); worker = null; }
+  if (terminateWorker) {
+    if (currentRun) stopRun(message || 'OAuth session cleared.');
+    else { worker?.terminate(); worker = null; }
+  }
   updateAccountUI();
   if (message) display('', message);
 }
@@ -274,8 +277,9 @@ async function run({ args } = {}) {
   const matchingOAuth = oauthSession && oauthSession.origin === effectiveOrigin ? oauthSession : null;
 
   const instance = worker || startWorker();
+  const timeoutMs = commandTimeoutMs(args);
   const promise = new Promise((resolve, reject) => {
-    currentRun = { resolve, reject, timer: setTimeout(() => stopRun('Command timed out. Narrow the query or reconnect your wallet.'), 120000) };
+    currentRun = { resolve, reject, timer: setTimeout(() => stopRun('Command timed out. Narrow the query or reconnect your wallet.'), timeoutMs) };
   });
   readyState();
   instance.postMessage({
@@ -313,8 +317,9 @@ document.addEventListener('keydown', event => { if (event.ctrlKey && event.key.t
 window.addEventListener('pagehide', () => { worker?.terminate(); clearConnection(); });
 window.addEventListener('pageshow', event => {
   if (event.persisted) clearConnection('Connect your wallet again after restoring this page.');
-  oauthSession = loadOAuthSession(sessionStorage);
-  updateAccountUI();
+  const restored = loadOAuthSession(sessionStorage);
+  if (restored) setOAuthSession(restored);
+  else clearOAuthState('', false);
 });
 
 // Browser agents receive command output only. Tokens, wallet providers and
@@ -341,7 +346,7 @@ async function completeOAuthCallback(captured) {
       display('', `✓ Signed in to Laevitas (${nextSession.origin})`);
     }
   } catch (error) {
-    clearOAuthState();
+    // Do not clear an existing valid OAuth session on a failed or forged callback.
     display('', '', error?.message || 'OAuth sign-in failed.');
   }
 }

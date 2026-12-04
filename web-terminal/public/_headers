@@ -8,12 +8,15 @@
   Cross-Origin-Resource-Policy: same-origin
 
 /oauth/callback
+  ! Cache-Control
   Cache-Control: no-store
 
 /oauth/callback.html
+  ! Cache-Control
   Cache-Control: no-store
 
 /build.json
+  ! Cache-Control
   Cache-Control: no-store
 
 /laevitas.wasm

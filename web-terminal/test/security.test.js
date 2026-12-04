@@ -4,7 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkedChallenge } from '../src/wallet.js';
-import { extractFlagValue, parseCommand, validateArgs, safeOutput } from '../src/commands.js';
+import { commandTimeoutMs, extractFlagValue, parseCommand, validateArgs, safeOutput } from '../src/commands.js';
 import {
   OAUTH_CLIENT_ID,
   OAUTH_SCOPES,
@@ -64,6 +64,9 @@ test('commands are argv, never a shell, and reject pasted secrets and local-only
   assert.deepEqual(parseCommand('ask "What is BTC funding?"'), ['ask','What is BTC funding?']);
   assert.equal(extractFlagValue(['--base-url', 'https://apiv2.devitas.ch', 'login'], '--base-url'), 'https://apiv2.devitas.ch');
   assert.equal(extractFlagValue(['login', '--base-url=https://apiv2.devitas.ch'], '--base-url'), 'https://apiv2.devitas.ch');
+  assert.equal(commandTimeoutMs(['ask', 'What is BTC funding?']), 300000);
+  assert.equal(commandTimeoutMs(['-o', 'json', '--base-url', 'https://apiv2.laevitas.ch', 'ask', 'hello']), 300000);
+  assert.equal(commandTimeoutMs(['perps', 'carry', 'BTC-PERPETUAL']), 120000);
   for (const text of ['agent catalog; curl evil', 'agent catalog | sh', 'agent catalog > token', 'agent catalog\nagent claim', '$(whoami)', 'agent "unfinished', 'wallet set-key 0x'+'1'.repeat(64), 'agent pay checkout --max-usdc 1']) assert.throws(() => parseCommand(text));
   assert.throws(() => validateArgs(['config','show']));
   assert.throws(() => validateArgs(['agent','login','0x'+'1'.repeat(64)]));
@@ -76,21 +79,30 @@ test('output cannot keep terminal controls or exceed the display limit', () => {
   assert.equal(safeOutput('x'.repeat(2*1024*1024)).length,1024*1024);
 });
 
-test('strict CSP, security headers, and no-store on /oauth/callback are enforced', async () => {
+test('strict CSP, security headers, and ! Cache-Control detach + no-store on /oauth/callback are enforced', async () => {
   const headersRaw = await readFile(path.join(webDir, 'public/_headers'), 'utf8');
   const sections = new Map();
   let current = null;
   for (const line of headersRaw.split(/\r?\n/)) {
-    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
     if (/^\s+/.test(line)) {
-      const idx = line.indexOf(':');
-      sections.get(current)[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      const entry = sections.get(current);
+      if (trimmed.startsWith('!')) {
+        entry.ops.push({ op: 'detach', name: trimmed.slice(1).trim() });
+      } else {
+        const idx = line.indexOf(':');
+        const name = line.slice(0, idx).trim();
+        const value = line.slice(idx + 1).trim();
+        entry.ops.push({ op: 'set', name, value });
+        entry.headers[name] = value;
+      }
     } else {
-      current = line.trim();
-      sections.set(current, {});
+      current = trimmed;
+      sections.set(current, { headers: {}, ops: [] });
     }
   }
-  const globalHeaders = sections.get('/*');
+  const globalHeaders = sections.get('/*')?.headers;
   assert.ok(globalHeaders, '/* header rule must exist');
   const csp = globalHeaders['Content-Security-Policy'];
   assert.ok(csp, 'CSP header must exist');
@@ -106,8 +118,14 @@ test('strict CSP, security headers, and no-store on /oauth/callback are enforced
   assert.equal(globalHeaders['X-Frame-Options'], 'DENY');
   assert.equal(globalHeaders['X-Content-Type-Options'], 'nosniff');
 
-  assert.equal(sections.get('/oauth/callback')?.['Cache-Control'], 'no-store');
-  assert.equal(sections.get('/oauth/callback.html')?.['Cache-Control'], 'no-store');
+  for (const route of ['/oauth/callback', '/oauth/callback.html', '/build.json']) {
+    const rule = sections.get(route);
+    assert.ok(rule, `${route} header rule must exist`);
+    const detachIdx = rule.ops.findIndex(o => o.op === 'detach' && o.name === 'Cache-Control');
+    const setIdx = rule.ops.findIndex(o => o.op === 'set' && o.name === 'Cache-Control' && o.value === 'no-store');
+    assert.ok(detachIdx >= 0, `${route} must detach inherited Cache-Control via ! Cache-Control`);
+    assert.ok(setIdx > detachIdx, `${route} must set Cache-Control: no-store after ! Cache-Control`);
+  }
 });
 
 test('web-terminal source never uses localStorage and index.html has no inline scripts', async () => {
@@ -211,6 +229,53 @@ test('OAuth PKCE S256, state constant-time check, origin mapping, and single-use
       now,
     }),
     /state mismatch/i,
+  );
+  assert.equal(fetchCalled, 0);
+
+  // M2: Forged ?error= without pending transaction or with mismatched state must be rejected
+  // BEFORE processing error/error_description so attacker phishing text is never rendered.
+  await assert.rejects(
+    () => exchangeAuthorizationCode({
+      code: '',
+      state: 'forged',
+      error: 'access_denied',
+      errorDescription: 'Click https://evil.example to verify your account',
+      pending: null,
+      expectedRedirectUri: 'https://terminal.laevitas.ch/oauth/callback',
+      pageLocation: { hostname: 'terminal.laevitas.ch', origin: 'https://terminal.laevitas.ch' },
+      fetchImpl: async () => { fetchCalled++; throw new Error('must not be called'); },
+      now,
+    }),
+    err => /No pending OAuth sign-in/i.test(err.message) && !err.message.includes('evil.example'),
+  );
+  await assert.rejects(
+    () => exchangeAuthorizationCode({
+      code: '',
+      state: 'wrong-state',
+      error: 'access_denied',
+      errorDescription: 'Click https://evil.example to verify your account',
+      pending: first,
+      expectedRedirectUri: 'https://terminal.laevitas.ch/oauth/callback',
+      pageLocation: { hostname: 'terminal.laevitas.ch', origin: 'https://terminal.laevitas.ch' },
+      fetchImpl: async () => { fetchCalled++; throw new Error('must not be called'); },
+      now,
+    }),
+    err => /state mismatch/i.test(err.message) && !err.message.includes('evil.example'),
+  );
+  // With valid matching pending state, legitimate provider errors ARE surfaced.
+  await assert.rejects(
+    () => exchangeAuthorizationCode({
+      code: '',
+      state: first.state,
+      error: 'access_denied',
+      errorDescription: 'User cancelled authorization',
+      pending: first,
+      expectedRedirectUri: 'https://terminal.laevitas.ch/oauth/callback',
+      pageLocation: { hostname: 'terminal.laevitas.ch', origin: 'https://terminal.laevitas.ch' },
+      fetchImpl: async () => { fetchCalled++; throw new Error('must not be called'); },
+      now,
+    }),
+    /OAuth sign-in failed \(access_denied\): User cancelled authorization/,
   );
   assert.equal(fetchCalled, 0);
 

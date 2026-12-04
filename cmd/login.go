@@ -62,6 +62,14 @@ and are never written to config.json or printed to terminal output.`,
 					Suggestion: "Run `laevitas login` to sign in directly in your browser.",
 				}
 			}
+			if loginNoBrowser {
+				return &cmdutil.CLIError{
+					CodeStr:    cmdutil.ErrCodeInvalidArgs,
+					StatusCode: http.StatusBadRequest,
+					Message:    "`--no-browser` is unavailable in the browser terminal.",
+					Suggestion: "Run `laevitas login` to sign in directly in your browser.",
+				}
+			}
 
 			cfg, err := cmdutil.LoadConfig()
 			if err != nil {

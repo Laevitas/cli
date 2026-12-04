@@ -362,11 +362,6 @@ export async function exchangeAuthorizationCode({
   fetchImpl = globalThis.fetch,
   now = Date.now(),
 }) {
-  if (error) {
-    const cleanErr = sanitizeOAuthText(error);
-    const cleanDesc = sanitizeOAuthText(errorDescription);
-    throw new Error(cleanDesc ? `OAuth sign-in failed (${cleanErr}): ${cleanDesc}` : `OAuth sign-in failed (${cleanErr}).`);
-  }
   if (!pending) {
     throw new Error('No pending OAuth sign-in transaction found. Run `login` to start again.');
   }
@@ -375,6 +370,11 @@ export async function exchangeAuthorizationCode({
   }
   if (!constantTimeEqual(pending.state, state)) {
     throw new Error('OAuth state mismatch. Sign-in aborted.');
+  }
+  if (error) {
+    const cleanErr = sanitizeOAuthText(error);
+    const cleanDesc = sanitizeOAuthText(errorDescription);
+    throw new Error(cleanDesc ? `OAuth sign-in failed (${cleanErr}): ${cleanDesc}` : `OAuth sign-in failed (${cleanErr}).`);
   }
   if (typeof code !== 'string' || !code.trim()) {
     throw new Error('OAuth callback did not include an authorization code.');

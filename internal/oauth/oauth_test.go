@@ -1694,4 +1694,27 @@ func TestBrowserRedirectURIAndTerminalClientLifecycle(t *testing.T) {
 	if strings.Contains(authErr.Error(), secretToken) {
 		t.Fatalf("error message leaked access token: %s", authErr.Error())
 	}
+
+	// L2: forceRefresh=true (e.g. after HTTP 401 server-side revocation) on a token
+	// with no refresh_token must clear the stored token immediately and return AUTH_EXPIRED.
+	if err := SaveToken(&Token{
+		Origin:      srv.URL,
+		ClientID:    BrowserClientID,
+		AccessToken: secretToken,
+		Scope:       BrowserScope,
+		ExpiresAt:   time.Now().UTC().Add(30 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !HasToken(srv.URL) {
+		t.Fatal("expected stored token before forceRefresh")
+	}
+	_, err = RefreshAccessToken(context.Background(), srv.URL, nil, true)
+	var forceErr *AuthError
+	if !errors.As(err, &forceErr) || forceErr.Code() != ErrCodeAuthExpired {
+		t.Fatalf("expected AUTH_EXPIRED on forceRefresh with no refresh_token, got %v", err)
+	}
+	if HasToken(srv.URL) {
+		t.Fatal("expected stale access-only token to be cleared on forceRefresh=true")
+	}
 }

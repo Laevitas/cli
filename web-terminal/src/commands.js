@@ -36,6 +36,22 @@ export function extractFlagValue(args, flagName) {
   return '';
 }
 
+const VALUE_GLOBAL_FLAGS = new Set(['-o', '--output', '--exchange', '--base-url', '--width']);
+
+export function commandTimeoutMs(args) {
+  if (!Array.isArray(args)) return 120000;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a.startsWith('-')) {
+      if (!a.includes('=') && VALUE_GLOBAL_FLAGS.has(a)) i++;
+      continue;
+    }
+    return a === 'ask' ? 300000 : 120000;
+  }
+  return 120000;
+}
+
 export function safeOutput(value) {
   // Output is always inserted as text, never HTML. Remove terminal control codes.
   return String(value).replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, 1024 * 1024);

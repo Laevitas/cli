@@ -9,15 +9,25 @@ function parseHeadersFile(text) {
   const rules = [];
   let current = null;
   for (const rawLine of text.split(/\r?\n/)) {
-    if (!rawLine.trim() || rawLine.trim().startsWith('#')) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
     if (/^\s+/.test(rawLine)) {
       if (!current) continue;
+      if (trimmed.startsWith('!')) {
+        const detachName = trimmed.slice(1).trim();
+        if (detachName) current.ops.push({ op: 'detach', name: detachName });
+        continue;
+      }
       const idx = rawLine.indexOf(':');
       if (idx > 0) {
-        current.headers[rawLine.slice(0, idx).trim()] = rawLine.slice(idx + 1).trim();
+        current.ops.push({
+          op: 'set',
+          name: rawLine.slice(0, idx).trim(),
+          value: rawLine.slice(idx + 1).trim(),
+        });
       }
     } else {
-      current = { pattern: rawLine.trim(), headers: {} };
+      current = { pattern: trimmed, ops: [] };
       rules.push(current);
     }
   }
@@ -30,7 +40,16 @@ function headersForPath(pathname) {
   const out = {};
   for (const rule of headerRules) {
     if (rule.pattern === '/*' || rule.pattern === pathname) {
-      Object.assign(out, rule.headers);
+      for (const item of rule.ops) {
+        if (item.op === 'detach') {
+          const target = item.name.toLowerCase();
+          for (const existing of Object.keys(out)) {
+            if (existing.toLowerCase() === target) delete out[existing];
+          }
+        } else {
+          out[item.name] = item.value;
+        }
+      }
     }
   }
   delete out['Content-Type'];

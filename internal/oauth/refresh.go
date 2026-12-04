@@ -104,6 +104,9 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 		oldRefreshToken = strings.TrimSpace(initialRefresh)
 	}
 	if oldRefreshToken == "" {
+		if forceRefresh {
+			_ = ClearToken(canonical)
+		}
 		return nil, &AuthError{
 			CodeStr:    ErrCodeAuthExpired,
 			StatusCode: http.StatusUnauthorized,

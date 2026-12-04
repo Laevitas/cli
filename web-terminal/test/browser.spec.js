@@ -412,3 +412,195 @@ test('OAuth callback rejects mismatched state, scrubs URL, and never contacts /o
   await expect(page.locator('#output')).toContainText('OAuth state mismatch');
   expect(await page.evaluate(()=>({local:localStorage.length,session:sessionStorage.length}))).toEqual({local:0,session:0});
 });
+
+test('forged ?error= callback ignores attacker text and preserves an active OAuth session',async({page})=>{
+  const activeToken='lvt_active_session_token_keep_me';
+  const corsHeaders={
+    'access-control-allow-origin':'*',
+    'access-control-allow-methods':'GET, POST, OPTIONS',
+    'access-control-allow-headers':'authorization, content-type',
+  };
+  await page.route(origin+'/**',async route=>{
+    const req=route.request(), pathname=new URL(req.url()).pathname;
+    if(req.method()==='OPTIONS') { await route.fulfill({status:204,headers:corsHeaders}); return; }
+    if(pathname==='/oauth/userinfo') {
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({sub:'usr-keep',email:'keep@laevitas.ch',plan:'pro',scopes:['read','ask'],history_months:null,has_api_access:true}),
+      });
+      return;
+    }
+    await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:'{}'});
+  });
+
+  await page.goto('/');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  await page.evaluate(tok=>{
+    sessionStorage.setItem('laevitas.oauth.session',JSON.stringify({
+      origin:'https://apiv2.laevitas.ch',
+      client_id:'laevitas-terminal',
+      access_token:tok,
+      scope:'read ask',
+      expires_at:new Date(Date.now()+3600000).toISOString(),
+      email:'keep@laevitas.ch',
+      plan:'pro',
+    }));
+  },activeToken);
+
+  await page.goto('/oauth/callback?error=access_denied&error_description=Visit+evil.example+now&state=forged');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  const scrubbed=new URL(page.url());
+  expect(scrubbed.pathname).toBe('/');
+  expect(scrubbed.search).toBe('');
+  const outText=await page.locator('#output').textContent();
+  expect(outText).toContain('No pending OAuth sign-in');
+  expect(outText).not.toContain('evil.example');
+  await expect(page.locator('#account-status')).toContainText('keep@laevitas.ch');
+
+  const whoami=await page.evaluate(()=>window.laevitasTerminal.run({args:['whoami']}));
+  expect(whoami.exitCode).toBe(0);
+  expect(whoami.json.data.email).toBe('keep@laevitas.ch');
+
+  // L4: --no-browser and --device are rejected cleanly in browser mode.
+  const noBrowser=await page.evaluate(()=>window.laevitasTerminal.run({args:['login','--no-browser','-o','json']}));
+  expect(noBrowser.exitCode).toBe(1);
+  expect(noBrowser.json.error.code).toBe('INVALID_ARGS');
+  const device=await page.evaluate(()=>window.laevitasTerminal.run({args:['login','--device','-o','json']}));
+  expect(device.exitCode).toBe(1);
+  expect(device.json.error.code).toBe('INVALID_ARGS');
+});
+
+test('laevitas ask streams real text/event-stream SSE frames and sanitizes definition steps in WASM',async({page})=>{
+  const sseToken='lvt_sse_access_token_xyz';
+  const backendOrigin='https://be.laevitas.ch';
+  const corsHeaders={
+    'access-control-allow-origin':'*',
+    'access-control-allow-methods':'GET, POST, OPTIONS',
+    'access-control-allow-headers':'authorization, content-type',
+  };
+  await page.route(backendOrigin+'/**',async route=>{
+    const req=route.request(), pathname=new URL(req.url()).pathname;
+    if(req.method()==='OPTIONS') { await route.fulfill({status:204,headers:corsHeaders}); return; }
+    expect(req.headers().authorization).toBe('Bearer '+sseToken);
+    if(pathname==='/assistant/agents') {
+      await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:JSON.stringify([{id:'agent-sse',is_default:true}])});
+      return;
+    }
+    if(pathname==='/assistant/sessions') {
+      await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:JSON.stringify({id:'sess-sse'})});
+      return;
+    }
+    if(pathname==='/assistant/sessions/sess-sse/messages') {
+      const sseBody=[
+        'event: run.started',
+        'data: {"run_id":"run-sse-1","agent_id":"agent-sse","session_id":"sess-sse"}',
+        '',
+        'event: tool.started',
+        'data: {"call_id":"c1","name":"lookup_metric_ontology","label":"Ontology lookup","detail":"metric:btc_iv_30d"}',
+        '',
+        'event: tool.finished',
+        'data: {"call_id":"c1","status":"completed"}',
+        '',
+        'event: text.delta',
+        'data: {"text":"BTC 30d IV is 52.4% "}',
+        '',
+        'event: text.delta',
+        'data: {"text":"vs 48.1% RV."}',
+        '',
+        'event: run.finished',
+        'data: {"run_id":"run-sse-1","status":"done"}',
+        '',
+      ].join('\n');
+      await route.fulfill({
+        status:200,
+        headers:{...corsHeaders,'content-type':'text/event-stream; charset=utf-8'},
+        body:sseBody,
+      });
+      return;
+    }
+    await route.fulfill({status:404,contentType:'application/json',headers:corsHeaders,body:'{}'});
+  });
+
+  await page.goto('/');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  await page.evaluate(tok=>{
+    sessionStorage.setItem('laevitas.oauth.session',JSON.stringify({
+      origin:'https://apiv2.laevitas.ch',
+      client_id:'laevitas-terminal',
+      access_token:tok,
+      scope:'read ask',
+      expires_at:new Date(Date.now()+3600000).toISOString(),
+      email:'sse@laevitas.ch',
+      plan:'pro',
+    }));
+  },sseToken);
+  await page.reload();
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  const askRes=await page.evaluate(()=>window.laevitasTerminal.run({args:['ask','Compare BTC 30d IV vs RV','-o','json']}));
+  expect(askRes.exitCode).toBe(0);
+  expect(askRes.json.success).toBe(true);
+  expect(askRes.json.data.run_id).toBe('run-sse-1');
+  expect(askRes.json.data.session_id).toBe('sess-sse');
+  expect(askRes.json.data.status).toBe('done');
+  expect(askRes.json.data.answer).toBe('BTC 30d IV is 52.4% vs 48.1% RV.');
+  expect(askRes.json.data.steps).toEqual([{label:'Checking definitions',status:'completed'}]);
+  expect(askRes.stdout).not.toContain('ontology');
+  expect(askRes.stdout).not.toContain('metric:');
+});
+
+test('signing out during an active command stops the worker and immediately unlocks UI controls',async({page})=>{
+  const tok='lvt_inflight_signout_token';
+  const corsHeaders={
+    'access-control-allow-origin':'*',
+    'access-control-allow-methods':'GET, POST, OPTIONS',
+    'access-control-allow-headers':'authorization, content-type',
+  };
+  let releaseCarry=null;
+  await page.route(origin+'/**',async route=>{
+    const req=route.request(), pathname=new URL(req.url()).pathname;
+    if(req.method()==='OPTIONS') { await route.fulfill({status:204,headers:corsHeaders}); return; }
+    if(pathname.endsWith('/perpetuals/carry')) {
+      await new Promise(resolve=>{releaseCarry=resolve;});
+      await route.abort().catch(()=>{});
+      return;
+    }
+    if(pathname==='/oauth/revoke') {
+      await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:'{}'});
+      return;
+    }
+    await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:'{}'});
+  });
+
+  await page.goto('/');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  await page.evaluate(t=>{
+    sessionStorage.setItem('laevitas.oauth.session',JSON.stringify({
+      origin:'https://apiv2.laevitas.ch',
+      client_id:'laevitas-terminal',
+      access_token:t,
+      scope:'read ask',
+      expires_at:new Date(Date.now()+3600000).toISOString(),
+      email:'active@laevitas.ch',
+      plan:'pro',
+    }));
+  },tok);
+  await page.reload();
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  await page.fill('#command','perps carry BTC-PERPETUAL');
+  await page.press('#command','Enter');
+  await expect(page.locator('#command')).toBeDisabled({timeout:5000});
+  await expect(page.locator('#stop')).toBeEnabled({timeout:5000});
+
+  await page.locator('#account-login').click();
+  await expect(page.locator('#command')).toBeEnabled({timeout:5000});
+  await expect(page.locator('#run')).toBeEnabled({timeout:5000});
+  await expect(page.locator('#stop')).toBeDisabled({timeout:5000});
+  await expect(page.locator('#account-login')).toHaveText('Sign in');
+  expect(await page.evaluate(()=>({local:localStorage.length,session:sessionStorage.length}))).toEqual({local:0,session:0});
+  releaseCarry?.();
+});
