@@ -316,24 +316,32 @@ async function runInternal({ args } = {}) {
 
 async function runExternal(input) {
   const args = typeof input === 'string' ? parseCommand(input) : validateArgs(input?.args);
-  if (isAskCommand(args) && navigator.userActivation?.isActive !== true) {
-    throw new Error('laevitas ask requires a direct user action (click or keypress).');
+  if (isAskCommand(args)) {
+    if (navigator.userActivation?.isActive !== true) {
+      throw new Error('laevitas ask requires a direct user action (click or keypress).');
+    }
+    if (!window.confirm('Allow this page script to run "laevitas ask" using your Laevitas credits?')) {
+      throw new Error('laevitas ask was cancelled by the user.');
+    }
   }
   return runInternal({ args });
 }
 
-async function submit(line) {
+async function submit(line, trusted = false) {
   try {
     if (line.trim() === 'clear') { output.replaceChildren(); input.value = ''; return; }
     const args = parseCommand(line);
+    if (isAskCommand(args) && !trusted) {
+      throw new Error('laevitas ask requires a trusted user action (click or keypress).');
+    }
     history.push(line); history = history.slice(-50); historyPosition = history.length;
     input.value = '';
     const result = await runInternal({ args }); display(args.join(' '), result.stdout, result.stderr);
   } catch (error) { display('', '', error.message); }
   finally { if (!input.disabled) input.focus(); }
 }
-$('command-form').addEventListener('submit', event => { event.preventDefault(); void submit(input.value); });
-for (const button of document.querySelectorAll('[data-command]')) button.addEventListener('click', () => void submit(button.dataset.command));
+$('command-form').addEventListener('submit', event => { event.preventDefault(); void submit(input.value, Boolean(event?.isTrusted)); });
+for (const button of document.querySelectorAll('[data-command]')) button.addEventListener('click', event => void submit(button.dataset.command, Boolean(event?.isTrusted)));
 $('clear').addEventListener('click', () => { output.replaceChildren(); });
 $('stop').addEventListener('click', () => stopRun());
 input.addEventListener('keydown', event => {

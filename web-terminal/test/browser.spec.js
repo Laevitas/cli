@@ -665,11 +665,11 @@ test('terminal.laevitas.ch refuses dev origins and terminal.devitas.ch refuses p
   }
 });
 
-test('window.laevitasTerminal.run refuses programmatic ask without a user gesture',async({page})=>{
+test('window.laevitasTerminal.run and synthetic DOM events refuse untrusted ask without user approval',async({page})=>{
   let backendHits=0;
   await page.route('https://be.devitas.ch/**',async route=>{backendHits++;await route.abort();});
   // Playwright's CDP Runtime.evaluate sets userGesture=true by default; pin userActivation
-  // to inactive in this test to simulate a background/programmatic script without user interaction.
+  // to inactive in the first check to simulate a background/programmatic script without user interaction.
   await page.addInitScript(()=>{
     Object.defineProperty(navigator,'userActivation',{
       value:Object.freeze({isActive:false,hasBeenActive:false}),
@@ -688,6 +688,8 @@ test('window.laevitasTerminal.run refuses programmatic ask without a user gestur
 
   await page.goto('/');
   await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  // 1. Programmatic window.laevitasTerminal.run without user gesture is refused.
   const res=await page.evaluate(async()=>{
     let strErr='', objErr='';
     try { await window.laevitasTerminal.run('ask "Programmatic ask"'); }
@@ -699,5 +701,26 @@ test('window.laevitasTerminal.run refuses programmatic ask without a user gestur
   expect(res.active).toBe(false);
   expect(res.strErr).toContain('requires a direct user action');
   expect(res.objErr).toContain('requires a direct user action');
+
+  // 2. Synthetic untrusted DOM submit event for `ask` is refused (event.isTrusted === false).
+  await page.evaluate(()=>{
+    const input=document.getElementById('command');
+    const form=document.getElementById('command-form');
+    input.value='ask "Synthetic submit ask"';
+    form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
+  });
+  await expect(page.locator('#output')).toContainText('requires a trusted user action');
+
+  // 3. Even when userActivation is active, external window.laevitasTerminal.run('ask ...') requires explicit confirm.
+  page.once('dialog',dialog=>dialog.dismiss());
+  const cancelledErr=await page.evaluate(async()=>{
+    Object.defineProperty(navigator,'userActivation',{
+      value:Object.freeze({isActive:true,hasBeenActive:true}),
+      configurable:true,
+    });
+    try { await window.laevitasTerminal.run('ask "Unconfirmed ask"'); return ''; }
+    catch (e) { return String(e?.message||e); }
+  });
+  expect(cancelledErr).toContain('cancelled by the user');
   expect(backendHits).toBe(0);
 });

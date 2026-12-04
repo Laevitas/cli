@@ -494,7 +494,7 @@ func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"device_code":      "dev-code-123",
 					"user_code":        "ABCD-EFGH",
-					"verification_uri": srv.URL + "/device",
+					"verification_uri": srv.URL + "/oauth/device",
 					"expires_in":       300,
 					"interval":         2,
 				})
@@ -539,7 +539,7 @@ func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoginDevice failed: %v", err)
 		}
-		if gotPrompt.UserCode != "ABCD-EFGH" || gotPrompt.VerificationURI != srv.URL+"/device" {
+		if gotPrompt.UserCode != "ABCD-EFGH" || gotPrompt.VerificationURI != srv.URL+"/oauth/device" {
 			t.Fatalf("unexpected prompt: %+v", gotPrompt)
 		}
 		if pollCount != 3 {
@@ -574,7 +574,7 @@ func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(map[string]any{
 							"device_code":      "dev-err",
 							"user_code":        "WXYZ-1234",
-							"verification_uri": srv.URL + "/device",
+							"verification_uri": srv.URL + "/oauth/device",
 							"expires_in":       60,
 							"interval":         1,
 						})
@@ -650,7 +650,7 @@ func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"device_code":      "dev-transient",
 					"user_code":        "TRAN-1234",
-					"verification_uri": srv.URL + "/device",
+					"verification_uri": srv.URL + "/oauth/device",
 					"expires_in":       300,
 					"interval":         1,
 				})
@@ -1288,7 +1288,7 @@ func TestClampDeviceTimingAndSlowDownCap(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"device_code":      "dev-cap",
 				"user_code":        "CAPS-9999",
-				"verification_uri": srv.URL + "/device",
+				"verification_uri": srv.URL + "/oauth/device",
 				"expires_in":       999999,
 				"interval":         9999,
 			})
@@ -1358,7 +1358,7 @@ func TestValidateDeviceVerificationURI(t *testing.T) {
 		{"normalized case and default port", "https://APP.LAEVITAS.CH:443/oauth/device", "https://APIV2.LAEVITAS.CH/"},
 		{"canonical prod api origin", "https://apiv2.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
 		{"canonical dev api origin", "https://apiv2.devitas.ch/oauth/device", "https://apiv2.devitas.ch"},
-		{"loopback origin for unit tests", "http://127.0.0.1:12345/device", "http://127.0.0.1:12345"},
+		{"loopback origin for unit tests", "http://127.0.0.1:12345/oauth/device", "http://127.0.0.1:12345"},
 	}
 	for _, tc := range validCases {
 		t.Run("accepts/"+tc.name, func(t *testing.T) {
@@ -1384,6 +1384,11 @@ func TestValidateDeviceVerificationURI(t *testing.T) {
 		{"user_code query param on canonical api", "https://apiv2.laevitas.ch/oauth/device?user_code=ABCD-1234", "https://apiv2.laevitas.ch"},
 		{"arbitrary query param on dashboard", "https://app.laevitas.ch/oauth/device?next=https://evil.example", "https://apiv2.laevitas.ch"},
 		{"wrong path on dashboard", "https://app.laevitas.ch/other", "https://apiv2.laevitas.ch"},
+		{"wrong path on canonical prod api", "https://apiv2.laevitas.ch/other", "https://apiv2.laevitas.ch"},
+		{"authorize path on canonical prod api", "https://apiv2.laevitas.ch/oauth/authorize", "https://apiv2.laevitas.ch"},
+		{"encoded path on canonical prod api", "https://apiv2.laevitas.ch/oauth%2Fdevice", "https://apiv2.laevitas.ch"},
+		{"arbitrary query param on canonical prod api", "https://apiv2.laevitas.ch/oauth/device?next=https://evil.example", "https://apiv2.laevitas.ch"},
+		{"wrong path on loopback api", "http://127.0.0.1:8080/evil", "http://127.0.0.1:8080"},
 		{"trailing slash on dashboard", "https://app.laevitas.ch/oauth/device/", "https://apiv2.laevitas.ch"},
 		{"encoded slash in dashboard path", "https://app.laevitas.ch/oauth%2Fdevice", "https://apiv2.laevitas.ch"},
 		{"http prod dashboard", "http://app.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
