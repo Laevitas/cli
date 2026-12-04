@@ -668,7 +668,13 @@ test('terminal.laevitas.ch refuses dev origins and terminal.devitas.ch refuses p
 test('window.laevitasTerminal.run refuses programmatic ask without a user gesture',async({page})=>{
   let backendHits=0;
   await page.route('https://be.devitas.ch/**',async route=>{backendHits++;await route.abort();});
+  // Playwright's CDP Runtime.evaluate sets userGesture=true by default; pin userActivation
+  // to inactive in this test to simulate a background/programmatic script without user interaction.
   await page.addInitScript(()=>{
+    Object.defineProperty(navigator,'userActivation',{
+      value:Object.freeze({isActive:false,hasBeenActive:false}),
+      configurable:true,
+    });
     sessionStorage.setItem('laevitas.oauth.session',JSON.stringify({
       origin:'https://apiv2.devitas.ch',
       client_id:'laevitas-terminal',
@@ -678,26 +684,18 @@ test('window.laevitasTerminal.run refuses programmatic ask without a user gestur
       email:'gesture@laevitas.ch',
       plan:'pro',
     }));
-    const timer=setInterval(async()=>{
-      const cmd=document.getElementById('command');
-      if(!cmd||cmd.disabled||!window.laevitasTerminal) return;
-      clearInterval(timer);
-      window.__gestureActive=Boolean(navigator.userActivation?.isActive);
-      try { await window.laevitasTerminal.run('ask "Programmatic ask"'); window.__progStrErr=''; }
-      catch (e) { window.__progStrErr=String(e?.message||e); }
-      try { await window.laevitasTerminal.run({args:['ask','Programmatic ask']}); window.__progObjErr=''; }
-      catch (e) { window.__progObjErr=String(e?.message||e); }
-      document.documentElement.dataset.progDone='1';
-    },50);
   });
 
   await page.goto('/');
-  await expect(page.locator('html[data-prog-done="1"]')).toBeAttached({timeout:45000});
-  const res=await page.evaluate(()=>({
-    active:window.__gestureActive,
-    strErr:window.__progStrErr,
-    objErr:window.__progObjErr,
-  }));
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  const res=await page.evaluate(async()=>{
+    let strErr='', objErr='';
+    try { await window.laevitasTerminal.run('ask "Programmatic ask"'); }
+    catch (e) { strErr=String(e?.message||e); }
+    try { await window.laevitasTerminal.run({args:['ask','Programmatic ask']}); }
+    catch (e) { objErr=String(e?.message||e); }
+    return {active:Boolean(navigator.userActivation?.isActive),strErr,objErr};
+  });
   expect(res.active).toBe(false);
   expect(res.strErr).toContain('requires a direct user action');
   expect(res.objErr).toContain('requires a direct user action');
