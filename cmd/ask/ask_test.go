@@ -15,13 +15,14 @@ import (
 	"time"
 
 	"github.com/laevitas/cli/internal/cmdutil"
+	"github.com/laevitas/cli/internal/oauth"
 )
 
 func TestAskSSEStreamingSanitizationPanelLinksAndJSONEnvelope(t *testing.T) {
 	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
 	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-dashboard-jwt")
 	t.Setenv("LAEVITAS_API_KEY", "must-not-be-used")
-	t.Setenv("LAEVITAS_INTERNAL_TOKEN", "must-not-be-used-internal")
+	t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
 
 	sessionCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,6 +392,335 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 			if strings.Contains(stdout.String(), forbidden) || strings.Contains(res.Answer, forbidden) {
 				t.Fatalf("split private token %q leaked: stdout=%q answer=%q", forbidden, stdout.String(), res.Answer)
 			}
+		}
+	})
+
+	t.Run("unified OAuth token auto-refreshed via /oauth/token when LAEVITAS_ACCESS_TOKEN is unset", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+		t.Setenv("LAEVITAS_API_KEY", "must-not-be-sent")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		oauthRefreshCalls := 0
+		oauthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/oauth/token" {
+				_ = r.ParseForm()
+				if r.FormValue("grant_type") == "refresh_token" && r.FormValue("refresh_token") == "ask-oauth-refresh-1" {
+					oauthRefreshCalls++
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"access_token":"ask-oauth-fresh-access","refresh_token":"ask-oauth-refresh-2","expires_in":3600}`))
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer oauthServer.Close()
+
+		var seenAuth string
+		backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenAuth = r.Header.Get("Authorization")
+			if r.Header.Get("apiKey") != "" || r.Header.Get("X-Internal-Service") != "" {
+				t.Errorf("ask leaked apiKey or X-Internal-Service")
+			}
+			if seenAuth != "Bearer ask-oauth-fresh-access" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r-oauth\",\"status\":\"done\",\"text\":\"Unified OAuth OK\"}\n\n")
+		}))
+		defer backendServer.Close()
+
+		if err := oauth.SaveToken(&oauth.Token{
+			Origin:       oauthServer.URL,
+			ClientID:     oauth.DefaultClientID,
+			AccessToken:  "ask-oauth-expired-access",
+			RefreshToken: "ask-oauth-refresh-1",
+			Scope:        oauth.DefaultScope,
+			ExpiresAt:    time.Now().UTC().Add(-2 * time.Minute),
+		}); err != nil {
+			t.Fatalf("SaveToken failed: %v", err)
+		}
+
+		var out bytes.Buffer
+		res, err := Run(context.Background(), Options{
+			Question:    "Check BTC funding",
+			SessionID:   "sess-oauth",
+			BackendURL:  backendServer.URL,
+			OAuthOrigin: oauthServer.URL,
+			JSONOutput:  true,
+			Out:         &out,
+		})
+		if err != nil {
+			t.Fatalf("Run with unified OAuth failed: %v", err)
+		}
+		if oauthRefreshCalls != 1 || seenAuth != "Bearer ask-oauth-fresh-access" || res.Answer != "Unified OAuth OK" {
+			t.Fatalf("oauthRefreshCalls=%d seenAuth=%q answer=%q", oauthRefreshCalls, seenAuth, res.Answer)
+		}
+	})
+
+	t.Run("explicit LAEVITAS_ACCESS_TOKEN takes precedence over disk OAuth token", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "explicit-env-token-wins")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		var seenAuth string
+		backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r-env\",\"status\":\"done\",\"text\":\"Env token OK\"}\n\n")
+		}))
+		defer backendServer.Close()
+
+		if err := oauth.SaveToken(&oauth.Token{
+			Origin:      backendServer.URL,
+			ClientID:    oauth.DefaultClientID,
+			AccessToken: "disk-oauth-token-should-not-win",
+			ExpiresAt:   time.Now().UTC().Add(1 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := Run(context.Background(), Options{
+			Question:    "ping",
+			SessionID:   "sess-env",
+			BackendURL:  backendServer.URL,
+			OAuthOrigin: backendServer.URL,
+			JSONOutput:  true,
+			Out:         &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if seenAuth != "Bearer explicit-env-token-wins" || res.Answer != "Env token OK" {
+			t.Fatalf("seenAuth=%q answer=%q", seenAuth, res.Answer)
+		}
+	})
+
+	t.Run("LAEVITAS_INTERNAL_TOKEN fails closed even when disk OAuth token exists", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "harness-internal-secret")
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+
+		hits := 0
+		backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer backendServer.Close()
+
+		if err := oauth.SaveToken(&oauth.Token{
+			Origin:      backendServer.URL,
+			ClientID:    oauth.DefaultClientID,
+			AccessToken: "local-user-oauth-must-not-be-used",
+			ExpiresAt:   time.Now().UTC().Add(1 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := Run(context.Background(), Options{
+			Question:    "hello",
+			SessionID:   "sess-1",
+			BackendURL:  backendServer.URL,
+			OAuthOrigin: backendServer.URL,
+		})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 ASK_AUTH_REQUIRED when LAEVITAS_INTERNAL_TOKEN is set, got %v", err)
+		}
+		if hits != 0 {
+			t.Fatalf("backend should never be contacted in internal-token mode, got %d hits", hits)
+		}
+	})
+
+	t.Run("follow-up queries channel=cli and falls back to limit=1 on 400", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		var queries []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/assistant/sessions" {
+				queries = append(queries, r.URL.RawQuery)
+				if r.URL.Query().Get("channel") == "cli" {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"unknown query param channel"}`))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"sessions":[{"id":"sess-cli-latest","agent_id":"agent-1"}]}`))
+				return
+			}
+			if r.Method == http.MethodPost && r.URL.Path == "/assistant/sessions/sess-cli-latest/messages" {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r-fu\",\"status\":\"done\",\"text\":\"Follow-up OK\"}\n\n")
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer server.Close()
+
+		res, err := Run(context.Background(), Options{
+			Question:   "continue",
+			FollowUp:   true,
+			BackendURL: server.URL,
+			JSONOutput: true,
+			Out:        &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("follow-up Run failed: %v", err)
+		}
+		if res.SessionID != "sess-cli-latest" {
+			t.Fatalf("SessionID = %q, want sess-cli-latest", res.SessionID)
+		}
+		if len(queries) != 2 || queries[0] != "channel=cli&limit=1" || queries[1] != "limit=1" {
+			t.Fatalf("unexpected follow-up queries: %v", queries)
+		}
+	})
+
+	t.Run("OAuth origin auto-derivation and cross-environment mismatch refusal", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_BASE_URL", "")
+		t.Setenv("LAEVITAS_API_BASE_URL", "")
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		if got := resolveOAuthOrigin("", "https://be.devitas.ch"); got != "https://apiv2.devitas.ch" {
+			t.Fatalf("resolveOAuthOrigin(dev) = %q, want https://apiv2.devitas.ch", got)
+		}
+		if got := resolveOAuthOrigin("", "https://be.laevitas.ch"); got != "https://apiv2.laevitas.ch" {
+			t.Fatalf("resolveOAuthOrigin(prod) = %q, want https://apiv2.laevitas.ch", got)
+		}
+
+		// Save prod & dev OAuth tokens, then verify gateway/cross-env/arbitrary hosts are refused fail-closed.
+		for _, origin := range []string{"https://apiv2.laevitas.ch", "https://apiv2.devitas.ch"} {
+			if err := oauth.SaveToken(&oauth.Token{
+				Origin:      origin,
+				ClientID:    oauth.DefaultClientID,
+				AccessToken: "oauth-token-never-leak-" + origin,
+				ExpiresAt:   time.Now().UTC().Add(1 * time.Hour),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, badBackend := range []string{
+			"https://api.laevitas.ch",
+			"https://api.devitas.ch",
+			"https://be.devitas.ch",
+			"https://evil.example",
+		} {
+			_, err := Run(context.Background(), Options{
+				Question:    "hello",
+				SessionID:   "sess-1",
+				BackendURL:  badBackend,
+				OAuthOrigin: "https://apiv2.laevitas.ch",
+			})
+			var cliErr *cmdutil.CLIError
+			if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
+				t.Fatalf("prod OAuth -> backend %q: expected 403 ASK_AUTH_REQUIRED refusal, got %v", badBackend, err)
+			}
+		}
+
+		for _, badBackend := range []string{
+			"https://api.devitas.ch",
+			"https://api.laevitas.ch",
+			"https://be.laevitas.ch",
+		} {
+			_, err := Run(context.Background(), Options{
+				Question:    "hello",
+				SessionID:   "sess-1",
+				BackendURL:  badBackend,
+				OAuthOrigin: "https://apiv2.devitas.ch",
+			})
+			var cliErr *cmdutil.CLIError
+			if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
+				t.Fatalf("dev OAuth -> backend %q: expected 403 ASK_AUTH_REQUIRED refusal, got %v", badBackend, err)
+			}
+		}
+	})
+
+	t.Run("HTTP 403 insufficient_scope and impersonated map to ASK_AUTH_REQUIRED", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"insufficient_scope", `{"code":"insufficient_scope","message":"Missing ask scope"}`},
+			{"impersonated", `{"code":"impersonated","message":"Impersonated tokens are not allowed"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+				t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+				t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer server.Close()
+
+				_, err := Run(context.Background(), Options{
+					Question:   "hello",
+					SessionID:  "sess-403",
+					BackendURL: server.URL,
+				})
+				var cliErr *cmdutil.CLIError
+				if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("%s: expected 403 ASK_AUTH_REQUIRED, got %v", tc.name, err)
+				}
+				if !strings.Contains(cliErr.Suggestion, "laevitas login") {
+					t.Fatalf("%s: expected laevitas login suggestion, got %q", tc.name, cliErr.Suggestion)
+				}
+			})
+		}
+	})
+
+	t.Run("ASK_AUTH_REQUIRED suggestion points to laevitas login and --device", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		_, err := Run(context.Background(), Options{
+			Question:    "hello",
+			BackendURL:  "http://127.0.0.1:1",
+			OAuthOrigin: "http://127.0.0.1:2",
+		})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired {
+			t.Fatalf("expected ASK_AUTH_REQUIRED, got %v", err)
+		}
+		if !strings.Contains(cliErr.Suggestion, "laevitas login") || !strings.Contains(cliErr.Suggestion, "--device") {
+			t.Fatalf("expected laevitas login (--device) suggestion, got %q", cliErr.Suggestion)
+		}
+	})
+
+	t.Run("path-escapes --session values containing slashes or traversal", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		var gotEscapedPath string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotEscapedPath = r.URL.EscapedPath()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r-esc\",\"status\":\"done\",\"text\":\"Escaped OK\"}\n\n")
+		}))
+		defer server.Close()
+
+		_, err := Run(context.Background(), Options{
+			Question:   "ping",
+			SessionID:  "../other",
+			BackendURL: server.URL,
+			JSONOutput: true,
+			Out:        &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		want := "/assistant/sessions/..%2Fother/messages"
+		if gotEscapedPath != want {
+			t.Fatalf("EscapedPath = %q, want %q (must percent-escape --session)", gotEscapedPath, want)
 		}
 	})
 }

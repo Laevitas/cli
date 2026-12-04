@@ -22,6 +22,7 @@ import (
 	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/cmdutil"
 	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/output"
 	"github.com/laevitas/cli/internal/version"
 )
@@ -54,15 +55,16 @@ type AskResult struct {
 
 // Options controls a single `laevitas ask` execution.
 type Options struct {
-	Question   string
-	AgentID    string
-	SessionID  string
-	FollowUp   bool
-	BackendURL string
-	JSONOutput bool
-	HTTPClient *http.Client
-	Out        io.Writer
-	ErrOut     io.Writer
+	Question    string
+	AgentID     string
+	SessionID   string
+	FollowUp    bool
+	BackendURL  string
+	OAuthOrigin string
+	JSONOutput  bool
+	HTTPClient  *http.Client
+	Out         io.Writer
+	ErrOut      io.Writer
 }
 
 type storedSession struct {
@@ -92,9 +94,10 @@ var Cmd = &cobra.Command{
 	Long: `Send a natural-language question to your Laevitas AI assistant via the
 Laevitas backend and stream the verified response in your terminal.
 
-Authentication uses your Laevitas dashboard account login (LAEVITAS_ACCESS_TOKEN
-or ~/.config/laevitas/session.json with automatic refresh). API keys and internal
-service tokens are never used by this command.
+Authentication uses your unified Laevitas OAuth login (` + "`laevitas login`" + ` or
+` + "`laevitas login --device`" + `) with automatic token refresh, falling back to
+LAEVITAS_ACCESS_TOKEN or legacy ~/.config/laevitas/session.json. API keys and
+internal service tokens are never used by this command.
 
 Use --follow-up to continue your most recent CLI conversation, or --session to
 target a specific conversation ID. Pass -o json for a structured envelope.`,
@@ -204,7 +207,8 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 		}
 	}
 
-	auth, err := loadUserAuth(ctx, httpClient, backendURL)
+	oauthOrigin := resolveOAuthOrigin(opts.OAuthOrigin, backendURL)
+	auth, err := resolveAccessToken(ctx, httpClient, oauthOrigin, backendURL)
 	if err != nil {
 		return nil, err
 	}
@@ -278,10 +282,109 @@ type userAuth struct {
 	accessToken  string
 	refreshToken string
 	fromEnv      bool
+	fromOAuth    bool
+	oauthOrigin  string
 	refreshed    bool
 }
 
-func loadUserAuth(ctx context.Context, httpClient *http.Client, backendURL string) (*userAuth, error) {
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func resolveOAuthOrigin(explicit, backendURL string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(cmdutil.BaseURL); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("LAEVITAS_API_BASE_URL")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("LAEVITAS_BASE_URL")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	// When base URL was not explicitly overridden, derive the matching OAuth origin
+	// from the target backend host so dev/prod environments never cross-pollinate.
+	if bu, err := url.Parse(strings.TrimSpace(backendURL)); err == nil && bu.Host != "" {
+		switch strings.ToLower(strings.TrimSuffix(bu.Hostname(), ".")) {
+		case "be.devitas.ch":
+			return "https://apiv2.devitas.ch"
+		case "be.laevitas.ch":
+			return "https://apiv2.laevitas.ch"
+		}
+	}
+	if cfg, err := cmdutil.LoadConfig(); err == nil && cfg != nil && strings.TrimSpace(cfg.BaseURL) != "" {
+		return strings.TrimRight(cfg.BaseURL, "/")
+	}
+	return config.DefaultBaseURL
+}
+
+// validateAskOAuthTarget refuses sending an OAuth token issued by oauthOrigin
+// to an incompatible or unallowlisted backendURL (preventing cross-environment
+// or arbitrary-host token leakage).
+func validateAskOAuthTarget(oauthOrigin, backendURL string) error {
+	canonicalOAuth, err := oauth.CanonicalOrigin(oauthOrigin)
+	if err != nil {
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskAuthRequired,
+			StatusCode: http.StatusForbidden,
+			Message:    fmt.Sprintf("Invalid OAuth origin %q for laevitas ask.", oauthOrigin),
+			Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
+		}
+	}
+	ou, err := url.Parse(canonicalOAuth)
+	if err != nil {
+		return err
+	}
+	bu, err := url.Parse(strings.TrimSpace(backendURL))
+	if err != nil || bu.Host == "" {
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeInvalidArgs,
+			Message:    fmt.Sprintf("invalid backend URL %q", backendURL),
+			Suggestion: "Use an HTTPS backend URL such as https://be.laevitas.ch.",
+		}
+	}
+	oauthHost := strings.ToLower(strings.TrimSuffix(ou.Hostname(), "."))
+	backendHost := strings.ToLower(strings.TrimSuffix(bu.Hostname(), "."))
+
+	allowed := false
+	switch {
+	case oauthHost == "apiv2.laevitas.ch":
+		allowed = backendHost == "be.laevitas.ch"
+	case oauthHost == "apiv2.devitas.ch":
+		allowed = backendHost == "be.devitas.ch"
+	case isLoopbackHostname(oauthHost):
+		allowed = isLoopbackHostname(backendHost)
+	default:
+		allowed = backendHost == oauthHost
+	}
+
+	if !allowed {
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskAuthRequired,
+			StatusCode: http.StatusForbidden,
+			Message:    fmt.Sprintf("Refused to send OAuth token for %s to incompatible backend %s (environment mismatch).", canonicalOAuth, backendURL),
+			Suggestion: "Match --base-url and --backend-url to the same environment (e.g. apiv2.laevitas.ch with be.laevitas.ch, or apiv2.devitas.ch with be.devitas.ch), or pass LAEVITAS_ACCESS_TOKEN explicitly.",
+		}
+	}
+	return nil
+}
+
+func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigin, backendURL string) (*userAuth, error) {
+	// 0. Fail closed when LAEVITAS_INTERNAL_TOKEN is set: internal service tokens
+	// can never invoke `laevitas ask` or piggyback on a local user's OAuth file.
+	if !browser.Enabled && strings.TrimSpace(os.Getenv("LAEVITAS_INTERNAL_TOKEN")) != "" {
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskAuthRequired,
+			StatusCode: http.StatusForbidden,
+			Message:    "`laevitas ask` cannot run with LAEVITAS_INTERNAL_TOKEN; internal service tokens cannot access personal assistant sessions or local OAuth credentials.",
+			Suggestion: "Unset LAEVITAS_INTERNAL_TOKEN and sign in with `laevitas login` (or `laevitas login --device`).",
+		}
+	}
+
+	// 1. Explicit LAEVITAS_ACCESS_TOKEN environment override always takes precedence.
 	if tok := strings.TrimSpace(os.Getenv("LAEVITAS_ACCESS_TOKEN")); tok != "" {
 		return &userAuth{accessToken: tok, fromEnv: true}, nil
 	}
@@ -289,9 +392,31 @@ func loadUserAuth(ctx context.Context, httpClient *http.Client, backendURL strin
 		return nil, askAuthRequiredError("Dashboard login session is unavailable in browser mode.")
 	}
 
+	// 2. Unified OAuth session (matching the active API v2 origin, auto-refreshed via /oauth/token).
+	var oauthErr error
+	if strings.TrimSpace(oauthOrigin) != "" && oauth.HasToken(oauthOrigin) {
+		if targetErr := validateAskOAuthTarget(oauthOrigin, backendURL); targetErr != nil {
+			return nil, targetErr
+		}
+		tok, err := oauth.RefreshAccessToken(ctx, oauthOrigin, httpClient, false)
+		if err == nil && tok != nil && strings.TrimSpace(tok.AccessToken) != "" {
+			return &userAuth{
+				accessToken:  tok.AccessToken,
+				refreshToken: tok.RefreshToken,
+				fromOAuth:    true,
+				oauthOrigin:  tok.Origin,
+			}, nil
+		}
+		oauthErr = err
+	}
+
+	// 3. Legacy ~/.config/laevitas/session.json fallback.
 	sess, err := readStoredSession()
 	if err != nil {
-		return nil, askAuthRequiredError("No Laevitas dashboard login session found.")
+		if oauthErr != nil {
+			return nil, askAuthRequiredError(fmt.Sprintf("OAuth session expired or invalid: %s", oauthErr))
+		}
+		return nil, askAuthRequiredError("No Laevitas account login found.")
 	}
 
 	needsRefresh := sess.AccessToken == "" || (!sess.ExpiresAt.IsZero() && time.Until(sess.ExpiresAt) <= 30*time.Second)
@@ -321,7 +446,7 @@ func askAuthRequiredError(msg string) *cmdutil.CLIError {
 		CodeStr:    cmdutil.ErrCodeAskAuthRequired,
 		StatusCode: http.StatusUnauthorized,
 		Message:    msg,
-		Suggestion: "Sign in to your Laevitas account and set LAEVITAS_ACCESS_TOKEN=<token> or store your session in ~/.config/laevitas/session.json.",
+		Suggestion: "Run `laevitas login` (or `laevitas login --device` for headless machines) to sign in with your Laevitas account.",
 	}
 }
 
@@ -517,7 +642,29 @@ func (c *askClient) doRequest(ctx context.Context, method, path string, body any
 		}
 	}
 
-	if resp.StatusCode == http.StatusUnauthorized && !c.auth.fromEnv && !c.auth.refreshed && c.auth.refreshToken != "" {
+	if resp.StatusCode == http.StatusUnauthorized && c.auth.fromOAuth && !c.auth.refreshed {
+		resp.Body.Close()
+		updated, refErr := oauth.RefreshAccessToken(ctx, c.auth.oauthOrigin, c.httpClient, true)
+		if refErr != nil {
+			return nil, askAuthRequiredError("OAuth session expired and automatic refresh failed.")
+		}
+		c.auth.accessToken = updated.AccessToken
+		c.auth.refreshToken = updated.RefreshToken
+		c.auth.refreshed = true
+
+		retryReq, err := makeReq(c.auth.accessToken)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = c.httpClient.Do(retryReq)
+		if err != nil {
+			return nil, &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskStreamError,
+				Message:    fmt.Sprintf("Retry request to %s failed: %s", c.backendURL, err),
+				Suggestion: "Check network connectivity and retry.",
+			}
+		}
+	} else if resp.StatusCode == http.StatusUnauthorized && !c.auth.fromEnv && !c.auth.fromOAuth && !c.auth.refreshed && c.auth.refreshToken != "" {
 		resp.Body.Close()
 		updated, refErr := refreshSession(ctx, c.httpClient, c.backendURL, c.auth.refreshToken)
 		if refErr != nil {
@@ -555,12 +702,23 @@ func (c *askClient) doRequest(ctx context.Context, method, path string, body any
 }
 
 func (c *askClient) fetchLatestSession(ctx context.Context) (string, string, error) {
-	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/sessions?limit=1", nil, "application/json")
+	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/sessions?channel=cli&limit=1", nil, "application/json")
 	if err != nil {
 		return "", "", err
 	}
-	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+
+	// Fallback for older backends that do not yet accept `channel` as a query filter.
+	if resp.StatusCode == http.StatusBadRequest {
+		resp, err = c.doRequest(ctx, http.MethodGet, "/assistant/sessions?limit=1", nil, "application/json")
+		if err != nil {
+			return "", "", err
+		}
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+	}
+
 	if resp.StatusCode >= 400 {
 		return "", "", mapHTTPError(resp.StatusCode, body)
 	}
@@ -703,7 +861,7 @@ func (c *askClient) sendMessageAndStream(
 		},
 	}
 
-	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions/"+sessionID+"/messages", payload, "text/event-stream, application/json")
+	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions/"+url.PathEscape(sessionID)+"/messages", payload, "text/event-stream, application/json")
 	if err != nil {
 		return nil, err
 	}
@@ -1033,6 +1191,32 @@ func mapHTTPError(status int, body []byte) *cmdutil.CLIError {
 			msg = "Authentication required for `laevitas ask`."
 		}
 		return askAuthRequiredError(msg)
+
+	case http.StatusForbidden:
+		combined := strings.ToLower(code + " " + parsed.Reason + " " + msg)
+		suggestion := "Run `laevitas login` (or `laevitas login --device` for headless machines) to re-authenticate with the required permissions."
+		switch {
+		case strings.Contains(combined, "insufficient_scope") || strings.Contains(combined, "scope"):
+			if msg == "" {
+				msg = "Your OAuth session does not include the `ask` scope required for `laevitas ask`."
+			}
+			suggestion = "Run `laevitas login` (or `laevitas login --device`) to grant `ask` scope."
+		case strings.Contains(combined, "impersonat"):
+			if msg == "" {
+				msg = "Impersonated sessions cannot use `laevitas ask`."
+			}
+			suggestion = "Run `laevitas login` with your own Laevitas account."
+		default:
+			if msg == "" {
+				msg = "Access forbidden for `laevitas ask` (HTTP 403)."
+			}
+		}
+		return &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeAskAuthRequired,
+			StatusCode: http.StatusForbidden,
+			Message:    msg,
+			Suggestion: suggestion,
+		}
 
 	case http.StatusPaymentRequired:
 		combined := strings.ToLower(code + " " + parsed.Reason + " " + msg)

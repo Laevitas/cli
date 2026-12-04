@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,12 +10,14 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	stdpath "path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/version"
 	"github.com/laevitas/cli/internal/x402"
 )
@@ -22,6 +25,7 @@ import (
 // Payment method constants for tracking how each request was authenticated.
 const (
 	PaymentMethodAPIKey   = "api-key"
+	PaymentMethodOAuth    = "oauth"
 	PaymentMethodCredit   = "credit"
 	PaymentMethodOnChain  = "on-chain"
 	PaymentMethodInternal = "internal"
@@ -30,7 +34,7 @@ const (
 // RequestMeta holds metadata from the last API request.
 type RequestMeta struct {
 	Duration      time.Duration
-	PaymentMethod string // "api-key", "credit", "on-chain", "internal"
+	PaymentMethod string // "api-key", "oauth", "credit", "on-chain", "internal"
 	Credits       string // remaining credits (x402)
 	Retries       int    // number of 429 retries before success
 	ResponseSize  int    // response body size in bytes
@@ -41,6 +45,7 @@ type Client struct {
 	baseURL       string
 	apiKey        string
 	internalToken string
+	useOAuth      bool
 	httpClient    *http.Client
 	Verbose       bool
 
@@ -59,50 +64,78 @@ func (c *Client) HasWallet() bool {
 }
 
 // NewClient creates a new API client from config.
-// The auth config field controls which auth method is used when both are set:
-//   - "auto" (default): API key if set, otherwise x402 wallet
-//   - "api-key": only use API key, ignore wallet
-//   - "x402": only use x402 wallet, ignore API key
+// Auth precedence:
+//  1. LAEVITAS_INTERNAL_TOKEN (in-cluster harness only, mutually exclusive)
+//  2. Explicit LAEVITAS_API_KEY or configured API key
+//  3. Stored OAuth session (internal/oauth) for the active BaseURL origin
+//  4. Existing wallet / x402 fallback
+//
+// The auth config field overrides automatic precedence:
+//   - "auto" (default): API key > OAuth session > x402 wallet
+//   - "api-key": only use API key, ignore OAuth and wallet
+//   - "oauth": only use OAuth Bearer session, ignore API key and wallet
+//   - "credits" / "x402": only use wallet / prepaid credits, ignore API key and OAuth
 func NewClient(cfg *config.Config) *Client {
+	c := &Client{
+		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
+		httpClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+
+	if browser.Enabled {
+		c.creditOnly = true
+		c.creditToken = cfg.BrowserCreditToken
+		return c
+	}
+
+	if cfg.InternalToken != "" {
+		// In-cluster internal-token mode: never inspect or send customer API keys, OAuth files, or x402.
+		c.internalToken = cfg.InternalToken
+		return c
+	}
+
 	authType := cfg.Auth
 	if authType == "" {
 		authType = config.AuthTypeAuto
 	}
 
 	apiKey := cfg.APIKey
+	apiKeyFromEnv := cfg.APIKeyFromEnv || (apiKey != "" && os.Getenv("LAEVITAS_API_KEY") != "")
+	authFromEnv := cfg.AuthFromEnv || os.Getenv("LAEVITAS_AUTH") != ""
+
+	// Explicit LAEVITAS_API_KEY env var takes precedence over disk config.json "auth": "oauth"
+	// unless LAEVITAS_AUTH env var explicitly requested oauth.
+	if authType == config.AuthTypeOAuth && apiKeyFromEnv && !authFromEnv {
+		authType = config.AuthTypeAPIKey
+	}
+
 	useWallet := cfg.WalletKey != ""
+	useOAuth := false
 
 	// Apply auth preference
 	switch authType {
 	case config.AuthTypeAPIKey:
 		useWallet = false
+		useOAuth = false
+	case config.AuthTypeOAuth:
+		apiKey = ""
+		useWallet = false
+		useOAuth = true
 	case config.AuthTypeX402, config.AuthTypeCredits:
 		apiKey = "" // don't send API key — use wallet only
+		useOAuth = false
+	default: // auto
+		if apiKey == "" && oauth.HasToken(cfg.BaseURL) {
+			useOAuth = true
+			useWallet = false
+		}
 	}
 
-	c := &Client{
-		creditOnly: authType == config.AuthTypeCredits,
-		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
-		apiKey:     apiKey,
-		httpClient: &http.Client{
-			Timeout:       30 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}
-	if browser.Enabled {
-		c.creditOnly = true
-		c.apiKey = ""
-		c.internalToken = ""
-		c.creditToken = cfg.BrowserCreditToken
-		useWallet = false
-	} else if cfg.InternalToken != "" {
-		// In-cluster internal-token mode: never send customer API keys or x402.
-		c.internalToken = cfg.InternalToken
-		c.apiKey = ""
-		c.creditToken = ""
-		c.creditOnly = false
-		useWallet = false
-	}
+	c.creditOnly = authType == config.AuthTypeCredits
+	c.apiKey = apiKey
+	c.useOAuth = useOAuth
 
 	// Initialize x402 payment client if wallet key is configured and not disabled
 	if useWallet {
@@ -530,6 +563,70 @@ func isAllowedInternalHost(rawURL string) bool {
 	}
 }
 
+// isOAuthBlockedPath returns true for payment, wallet, or agent key-management
+// routes (/x402/* or /agents/*) where OAuth Bearer tokens must never be sent.
+// Percent-decodes and cleans the path fail-closed so encoded bypasses like
+// /api/v1/%78402/... or /api/v1/%61gents/... are blocked client-side.
+func isOAuthBlockedPath(rawPath string) bool {
+	p := strings.TrimSpace(rawPath)
+	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+		p = p[:idx]
+	}
+	checkSegments := func(s string) bool {
+		for _, seg := range strings.Split(strings.ToLower(s), "/") {
+			if seg == "x402" || seg == "agents" {
+				return true
+			}
+		}
+		return false
+	}
+	checkPath := func(s string) bool {
+		if checkSegments(s) {
+			return true
+		}
+		return checkSegments(stdpath.Clean("/" + s))
+	}
+	if checkPath(p) {
+		return true
+	}
+	decoded, err := url.PathUnescape(p)
+	if err != nil {
+		// Fail closed on malformed percent-encoding.
+		return true
+	}
+	if checkPath(decoded) {
+		return true
+	}
+	decoded2, err := url.PathUnescape(decoded)
+	if err != nil {
+		return true
+	}
+	if decoded2 != decoded && checkPath(decoded2) {
+		return true
+	}
+	return false
+}
+
+func redactAuthorizationHeader(dumpStr, oauthToken string) string {
+	if oauthToken != "" {
+		dumpStr = strings.ReplaceAll(dumpStr, oauthToken, "[redacted]")
+	}
+	lines := strings.Split(dumpStr, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimRight(line, "\r")
+		if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
+			if strings.EqualFold(strings.TrimSpace(trimmed[:colon]), "Authorization") {
+				suffix := ""
+				if strings.HasSuffix(line, "\r") {
+					suffix = "\r"
+				}
+				lines[i] = trimmed[:colon+1] + " [redacted]" + suffix
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // Do performs an authenticated API request and returns the raw body.
 // It automatically retries on 429 with exponential backoff and wraps
 // network errors with user-friendly messages.
@@ -542,11 +639,33 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 		}
 	}
 
+	if c.useOAuth && isOAuthBlockedPath(path) {
+		return nil, &APIError{
+			StatusCode: http.StatusForbidden,
+			Message:    "Refused to send OAuth Bearer token to payment, wallet, or agent management endpoint (/x402/* or /agents/*). Run `laevitas login` for data reads or use wallet auth for `/x402/*` and `/agents/*`.",
+			Endpoint:   path,
+		}
+	}
+
+	var oauthToken string
+	if c.useOAuth {
+		tok, err := oauth.ValidAccessToken(context.Background(), c.baseURL, c.httpClient)
+		if err != nil {
+			return nil, &APIError{
+				StatusCode: http.StatusUnauthorized,
+				Message:    fmt.Sprintf("OAuth session invalid or expired: %s. Run `laevitas login`.", err),
+				Endpoint:   path,
+			}
+		}
+		oauthToken = tok
+	}
+
 	fullURL := c.buildURL(path, params)
 	c.LastMeta = RequestMeta{} // reset for each call
 	startTime := time.Now()
 
 	usedCredit := false
+	oauthRefreshed := false
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		req, err := http.NewRequest(method, fullURL, nil)
@@ -554,11 +673,13 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			return nil, fmt.Errorf("creating request: %w", err)
 		}
 
-		// Auth — mutually exclusive: X-Internal-Service > apiKey > X-Credit-Token
+		// Auth — mutually exclusive: X-Internal-Service > apiKey > OAuth Bearer > X-Credit-Token
 		if c.internalToken != "" {
 			req.Header.Set("X-Internal-Service", c.internalToken)
 		} else if c.apiKey != "" {
 			req.Header.Set("apiKey", c.apiKey)
+		} else if c.useOAuth {
+			req.Header.Set("Authorization", "Bearer "+oauthToken)
 		} else if c.creditToken != "" {
 			req.Header.Set("X-Credit-Token", c.creditToken)
 			usedCredit = true
@@ -575,6 +696,9 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			}
 			if c.apiKey != "" {
 				dumpStr = strings.Replace(dumpStr, c.apiKey, config.MaskKey(c.apiKey), -1)
+			}
+			if c.useOAuth || oauthToken != "" {
+				dumpStr = redactAuthorizationHeader(dumpStr, oauthToken)
 			}
 			if c.creditToken != "" {
 				dumpStr = strings.Replace(dumpStr, c.creditToken, config.MaskKey(c.creditToken), -1)
@@ -601,7 +725,7 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			// Print headers
 			for k, vals := range resp.Header {
 				for _, v := range vals {
-					if strings.EqualFold(k, "X-Credit-Token") || strings.EqualFold(k, "Set-Cookie") || strings.EqualFold(k, "X-Internal-Service") {
+					if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "X-Credit-Token") || strings.EqualFold(k, "Set-Cookie") || strings.EqualFold(k, "X-Internal-Service") {
 						v = "[redacted]"
 					}
 					fmt.Fprintf(os.Stderr, "%s: %s\n", k, v)
@@ -611,6 +735,9 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			bodyStr := string(body)
 			if c.internalToken != "" {
 				bodyStr = strings.ReplaceAll(bodyStr, c.internalToken, "[redacted]")
+			}
+			if oauthToken != "" {
+				bodyStr = strings.ReplaceAll(bodyStr, oauthToken, "[redacted]")
 			}
 			if c.apiKey != "" {
 				bodyStr = strings.ReplaceAll(bodyStr, c.apiKey, config.MaskKey(c.apiKey))
@@ -624,8 +751,8 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			fmt.Fprintf(os.Stderr, "\n%s\n", bodyStr)
 		}
 
-		// Cache credit token and credits remaining from any response (never in internal-token mode)
-		if c.internalToken == "" {
+		// Cache credit token and credits remaining from any response (never in internal-token or OAuth mode)
+		if c.internalToken == "" && !c.useOAuth {
 			c.extractCreditHeaders(resp)
 		}
 
@@ -638,18 +765,27 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 				c.LastMeta.PaymentMethod = PaymentMethodInternal
 			} else if c.apiKey != "" {
 				c.LastMeta.PaymentMethod = PaymentMethodAPIKey
+			} else if c.useOAuth {
+				c.LastMeta.PaymentMethod = PaymentMethodOAuth
 			} else if usedCredit {
 				c.LastMeta.PaymentMethod = PaymentMethodCredit
 			}
 			return body, nil
 		}
 
-		// 402: Payment Required — try x402 payment (never in internal-token mode)
+		// 402: Payment Required — try x402 payment (never in internal-token or OAuth mode)
 		if resp.StatusCode == http.StatusPaymentRequired {
 			if c.internalToken != "" {
 				return nil, &APIError{
 					StatusCode: resp.StatusCode,
 					Message:    "Internal service request received HTTP 402; x402 payment is disabled in internal-token mode.",
+					Endpoint:   path,
+				}
+			}
+			if c.useOAuth {
+				return nil, &APIError{
+					StatusCode: resp.StatusCode,
+					Message:    "OAuth request received HTTP 402; x402 payment fallback is disabled in OAuth mode. Run `laevitas login` or check your plan.",
 					Endpoint:   path,
 				}
 			}
@@ -669,6 +805,24 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 			// Never attempt x402 fallback when using internal-service authentication.
 			if c.internalToken != "" {
 				apiErr.Message = fmt.Sprintf("Internal service authentication failed (HTTP %d). Check LAEVITAS_INTERNAL_TOKEN.", resp.StatusCode)
+				return nil, apiErr
+			}
+			// OAuth mode: auto-refresh once on 401 and retry; never fall back to x402.
+			if c.useOAuth {
+				if resp.StatusCode == http.StatusUnauthorized && !oauthRefreshed {
+					oauthRefreshed = true
+					refreshed, refErr := oauth.RefreshAccessToken(context.Background(), c.baseURL, c.httpClient, true)
+					if refErr == nil && refreshed != nil && refreshed.AccessToken != "" {
+						oauthToken = refreshed.AccessToken
+						attempt--
+						continue
+					}
+				}
+				if resp.StatusCode == http.StatusForbidden {
+					apiErr.Message = "OAuth access forbidden (HTTP 403). Run `laevitas login`."
+				} else {
+					apiErr.Message = "OAuth authentication invalid or expired (HTTP 401). Run `laevitas login`."
+				}
 				return nil, apiErr
 			}
 			// If wallet is configured (no API key), treat 401 as 402 — trigger x402 payment

@@ -1,11 +1,33 @@
 # Authentication
 
-Two REST auth paths; WebSocket is API-key only today.
+Four REST auth paths with strict precedence; WebSocket is API-key only today.
+
+## Auth precedence (`auto` mode)
+
+1. `LAEVITAS_INTERNAL_TOKEN` (in-cluster harness only; pinned to internal API v2 hosts + loopback)
+2. Explicit `LAEVITAS_API_KEY` or configured API key in `~/.config/laevitas/config.json`
+3. **OAuth session** from `laevitas login` (stored per API origin in `~/.config/laevitas/oauth-<hash>.json` with `0600` perms)
+4. x402 wallet / prepaid credits fallback
+
+## OAuth login (recommended for humans & unified REST + `ask`)
+
+```bash
+laevitas login                       # Browser PKCE S256 login (loopback 127.0.0.1)
+laevitas login --no-browser          # Print authorize URL without launching a browser
+laevitas login --device              # Headless / SSH / CI device-code flow
+laevitas whoami [-o json]            # Show auth method, email, plan, scopes, history limit, expiry
+laevitas logout [-o json]            # Revoke tokens via /oauth/revoke and delete local 0600 file
+```
+
+- Requests `read`, `ask`, and `offline_access` scopes so one login authenticates both market-data REST commands and `laevitas ask`.
+- Access tokens auto-refresh transparently via `POST /oauth/token` (proactively within 60s of expiry and once on HTTP 401).
+- **Fail closed:** OAuth Bearer tokens are never sent to `/x402/*` or `/agents/*` routes (rejected locally with HTTP 403), never fall back to x402 payments on 401/403, are never stored in `config.json`, and are always redacted (`[redacted]`) in `--verbose` logs.
+- `laevitas ask` checks explicit `LAEVITAS_ACCESS_TOKEN` first, then uses the stored OAuth session for the environment-matched API origin, then legacy `~/.config/laevitas/session.json`. It fails closed if `LAEVITAS_INTERNAL_TOKEN` is set and never uses `LAEVITAS_API_KEY`.
 
 ## API key
 
 ```bash
-LAEVITAS_API_KEY=<key> laevitas …          # env override (highest priority)
+LAEVITAS_API_KEY=<key> laevitas …          # env override (takes precedence over OAuth)
 laevitas config set api_key <key>          # persist to ~/.config/laevitas/config.json
 laevitas config init                       # interactive setup
 ```
@@ -26,9 +48,9 @@ Credits are drawn by the age of the oldest data a request asks for: **1 credit**
 
 ## Choosing the path
 
-`LAEVITAS_AUTH=auto|api-key|x402` controls preference when both are configured. Default `auto` = API key first, wallet fallback on 401/402.
+`LAEVITAS_AUTH=auto|api-key|oauth|credits|x402` controls preference when multiple credentials are configured. Default `auto` = API key > OAuth session > x402 wallet.
 
-Read `.meta.auth` on every response to confirm which path served it: `api-key`, `credit` (cached x402 token), or `on-chain` (fresh payment).
+Read `.meta.auth` on every response to confirm which path served it: `oauth`, `api-key`, `credit` (cached x402 token), `on-chain` (fresh payment), or `internal`.
 
 ## Budget-aware loop (wallet path)
 

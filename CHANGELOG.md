@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at 0.5.0.
 
+## [Unreleased]
+
+### Added
+
+- Unified OAuth 2.0 login commands: `laevitas login` (browser PKCE S256 loopback flow, `--no-browser`, and headless `--device` code flow), `laevitas logout` (revokes tokens via `/oauth/revoke` and clears local `0600` credential file with warning if remote revocation fails), and `laevitas whoami` (active auth method, email/user ID, plan, scopes, `history_months` / `has_api_access`, and token expiry).
+- Unified OAuth Bearer authentication (`LAEVITAS_AUTH=oauth` and automatic `auto` fallback after `LAEVITAS_INTERNAL_TOKEN` and API keys) with per-origin `0600` token storage, strict origin pinning on discovery/device endpoints, automatic token refresh rotation (with per-origin locking and `invalid_grant` local cleanup), fail-closed blocking of `/x402/*` and `/agents/*` (including percent-encoded paths), zero x402 fallback, and full `--verbose` redaction.
+- Unified OAuth integration in `laevitas ask` with environment-matched OAuth origin derivation, cross-environment token mismatch refusal, `channel=cli` follow-up filtering, and HTTP 403 `ASK_AUTH_REQUIRED` mapping.
+
+### Changed
+
+- `laevitas doctor` and the interactive REPL recognize OAuth login sessions as healthy authentication without prompting API-key onboarding.
+- `laevitas commands --read-only` excludes `login`, `logout`, and `whoami`.
+- Updated `README.md` and `skills/laevitas-cli/` documentation for OAuth authentication.
+
 ## [0.14.0] — 2026-12-03
 
 ### Added

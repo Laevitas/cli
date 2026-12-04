@@ -18,6 +18,7 @@ import (
 	"github.com/laevitas/cli/internal/api"
 	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/output"
 	"github.com/laevitas/cli/internal/x402"
 )
@@ -338,8 +339,9 @@ func MustClient() (*api.Client, *config.Config) {
 		}
 	}
 
-	// Require an API key, wallet key, browser credit token, or internal service token.
-	if cfg.APIKey == "" && cfg.WalletKey == "" && cfg.BrowserCreditToken == "" && cfg.InternalToken == "" {
+	// Require an internal service token, API key, wallet key, browser credit token, or OAuth session.
+	// Check InternalToken first so in-cluster mode never inspects disk OAuth files.
+	if cfg.InternalToken == "" && cfg.APIKey == "" && cfg.WalletKey == "" && cfg.BrowserCreditToken == "" && !oauth.HasToken(cfg.BaseURL) {
 		if browser.Enabled {
 			output.Errorf("Connect your browser wallet with agent login before requesting live data. Catalog and sample remain free.")
 			os.Exit(1)
@@ -384,8 +386,8 @@ func promptOnboarding(cfg *config.Config) bool {
 		if p.Format == output.FormatJSON {
 			PrintErrorEnvelope(p, &CLIError{
 				CodeStr:    ErrCodeAuthMissing,
-				Message:    "No authentication configured (API key, wallet key, or internal token).",
-				Suggestion: "Set LAEVITAS_API_KEY=<key>, run `laevitas config set api_key <key>`, or run `laevitas wallet init --generate`.",
+				Message:    "No authentication configured (OAuth session, API key, wallet key, or internal token).",
+				Suggestion: "Run `laevitas login` (or `laevitas login --device`), set LAEVITAS_API_KEY=<key>, or run `laevitas wallet init --generate`.",
 			})
 			return false
 		}
@@ -835,6 +837,8 @@ func printRequestMeta(client *api.Client, endpoint string, params *api.RequestPa
 		authStr = fmt.Sprintf("%s%sx402 on-chain%s", bold, green, reset)
 	case api.PaymentMethodCredit:
 		authStr = fmt.Sprintf("%s%sx402 credit%s", bold, green, reset)
+	case api.PaymentMethodOAuth:
+		authStr = fmt.Sprintf("%s%soauth%s", bold, green, reset)
 	case api.PaymentMethodInternal:
 		authStr = fmt.Sprintf("%sinternal%s", bold, reset)
 	default:
@@ -1150,7 +1154,10 @@ func PrintErrorEnvelope(p *output.Printer, err error) {
 func suggestionForAPIError(e *api.APIError) string {
 	switch e.StatusCode {
 	case 401, 403:
-		return "Verify LAEVITAS_API_KEY, LAEVITAS_INTERNAL_TOKEN, or run `laevitas config set api_key <key>`."
+		if strings.Contains(strings.ToLower(e.Message), "oauth") || strings.Contains(strings.ToLower(e.Message), "laevitas login") {
+			return "Run `laevitas login` (or `laevitas login --device` on headless machines)."
+		}
+		return "Run `laevitas login`, or verify LAEVITAS_API_KEY / LAEVITAS_INTERNAL_TOKEN."
 	case 404:
 		return "Run `laevitas instruments list -o json` or `laevitas <group> catalog -o json` to discover valid instrument names."
 	case 429:

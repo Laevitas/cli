@@ -58,6 +58,9 @@ func TestCommandManifestReadOnlyExcludesMutatingAndInteractive(t *testing.T) {
 		"dash",
 		"watch",
 		"update",
+		"login",
+		"logout",
+		"whoami",
 		"ask",
 		// Non-leaf parent group commands must also be excluded from --read-only.
 		"options",
@@ -123,6 +126,9 @@ func TestCommandManifestIncludesIntentAndAnswersWithoutPrivateTerms(t *testing.T
 		"perps carry",
 		"spot snapshot",
 		"analytics realized-volatility",
+		"login",
+		"logout",
+		"whoami",
 	} {
 		entry, ok := byPath[path]
 		if !ok {

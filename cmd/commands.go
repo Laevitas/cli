@@ -354,6 +354,9 @@ func commandRequiresAuth(path string) bool {
 		"version":               true,
 		"commands":              true,
 		"doctor":                true,
+		"login":                 true,
+		"logout":                true,
+		"whoami":                true,
 		"update":                true,
 		"config init":           true,
 		"config show":           true,
@@ -420,6 +423,8 @@ func commandIsReadOnly(path string) bool {
 	case path == "watch":
 		return false
 	case path == "update":
+		return false
+	case path == "login" || path == "logout" || path == "whoami":
 		return false
 	case path == "ask" || strings.HasPrefix(path, "ask "):
 		return false
@@ -558,10 +563,28 @@ var commandIntents = map[string]commandIntentMeta{
 			"Find exact canonical instrument names across exchanges before running time-series queries",
 		},
 	},
+	"login": {
+		Intent: "Sign in to your Laevitas account via OAuth (browser PKCE or headless --device code flow) for REST data and laevitas ask",
+		Answers: []string{
+			"Authenticate the CLI interactively in a browser or headlessly over SSH/CI with --device",
+		},
+	},
+	"logout": {
+		Intent: "Revoke stored OAuth tokens for the active API origin and delete the local credential file",
+		Answers: []string{
+			"Sign out of the active Laevitas OAuth session on this machine",
+		},
+	},
+	"whoami": {
+		Intent: "Inspect active CLI authentication method, account email, plan, scopes, history limit, and token expiry",
+		Answers: []string{
+			"Which Laevitas account, plan, scopes, and auth method is the CLI currently using?",
+		},
+	},
 }
 
 func commandOutputModes(path string) []string {
-	if path == "ask" {
+	if path == "ask" || path == "login" || path == "logout" || path == "whoami" {
 		return []string{"auto", "json"}
 	}
 	if strings.HasPrefix(path, "agent ") {
