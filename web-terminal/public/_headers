@@ -1,12 +1,22 @@
 /*
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://apiv2.laevitas.ch https://apiv2.devitas.ch; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://app.laevitas.ch https://v3.laevitas.ch https://app.devitas.ch https://lvt-dashboard-v3-dev.pages.dev
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://apiv2.laevitas.ch https://apiv2.devitas.ch https://be.laevitas.ch https://be.devitas.ch; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=()
   Cache-Control: no-cache
   Cross-Origin-Resource-Policy: same-origin
 
+/oauth/callback
+  ! Cache-Control
+  Cache-Control: no-store
+
+/oauth/callback.html
+  ! Cache-Control
+  Cache-Control: no-store
+
 /build.json
+  ! Cache-Control
   Cache-Control: no-store
 
 /laevitas.wasm

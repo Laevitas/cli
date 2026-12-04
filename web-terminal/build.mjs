@@ -14,6 +14,8 @@ const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 await cp(path.join(directory, 'public'), dist, { recursive: true });
+await mkdir(path.join(dist, 'oauth'), { recursive: true });
+await cp(path.join(directory, 'public/index.html'), path.join(dist, 'oauth/callback.html'));
 await build({ entryPoints: [path.join(directory, 'src/app.js')], bundle: true, format: 'esm', target: 'es2022', outfile: path.join(dist, 'app.js'), minify: true, sourcemap: false });
 const goroot = execFileSync('go', ['env', 'GOROOT'], { cwd: root, encoding: 'utf8' }).trim();
 const runtime = await readFile(path.join(goroot, 'lib/wasm/wasm_exec.js'), 'utf8');

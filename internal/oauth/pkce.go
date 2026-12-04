@@ -78,3 +78,28 @@ func ValidateLoopbackRedirectURI(raw string) error {
 	}
 	return nil
 }
+
+// ValidateBrowserRedirectURI checks that redirectURI is an exact /oauth/callback
+// URI on HTTPS (or HTTP loopback for local development / Playwright tests) with
+// no userinfo, query parameters, or fragment.
+func ValidateBrowserRedirectURI(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid browser redirect URI: %w", err)
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("browser redirect URI must not contain userinfo, query, or fragment: %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return fmt.Errorf("invalid browser redirect URI host: %q", raw)
+	}
+	if scheme != "https" && !(scheme == "http" && isLoopbackHost(host)) {
+		return fmt.Errorf("browser redirect URI must use https (or http on loopback): %q", raw)
+	}
+	if u.Path != "/oauth/callback" {
+		return fmt.Errorf("browser redirect URI must use /oauth/callback path, got %q", u.Path)
+	}
+	return nil
+}

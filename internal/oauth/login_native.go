@@ -292,15 +292,16 @@ const deviceVerificationPath = "/oauth/device"
 // ValidateDeviceVerificationURI validates the RFC 8628 verification_uri returned
 // by the device authorization endpoint.
 //
-// It allows either the canonical OAuth origin itself (backwards compatibility
-// and loopback unit tests) or the exact matching Laevitas dashboard origin
+// It allows either the canonical OAuth origin itself (including loopback unit
+// tests) or the exact matching Laevitas dashboard origin
 // (https://app.laevitas.ch for https://apiv2.laevitas.ch, or
-// https://app.devitas.ch for https://apiv2.devitas.ch) strictly at path
-// /oauth/device with no query parameters.
+// https://app.devitas.ch for https://apiv2.devitas.ch), in BOTH cases strictly
+// at path /oauth/device with no encoded path segments, query parameters, or
+// fragment.
 //
 // It strictly rejects cross-environment mismatches, arbitrary third-party hosts,
-// non-HTTPS non-loopback URLs, embedded credentials, fragments, and any
-// user_code query parameter.
+// non-HTTPS non-loopback URLs, embedded credentials, fragments, non-/oauth/device
+// paths, and any query parameters (including user_code).
 func ValidateDeviceVerificationURI(rawURI, canonicalOAuthOrigin string) error {
 	canonical, err := CanonicalOrigin(canonicalOAuthOrigin)
 	if err != nil {
@@ -315,15 +316,10 @@ func ValidateDeviceVerificationURI(rawURI, canonicalOAuthOrigin string) error {
 		return fmt.Errorf("invalid device verification_uri %q", rawURI)
 	}
 	if u.RawQuery != "" {
-		q, parseErr := url.ParseQuery(u.RawQuery)
-		if parseErr != nil {
-			return fmt.Errorf("invalid query in device verification_uri %q", rawURI)
-		}
-		for k := range q {
-			if strings.EqualFold(k, "user_code") {
-				return fmt.Errorf("device verification_uri %q must not contain a user_code query parameter", rawURI)
-			}
-		}
+		return fmt.Errorf("device verification_uri %q must not contain query parameters", rawURI)
+	}
+	if u.Path != deviceVerificationPath || u.RawPath != "" || u.EscapedPath() != deviceVerificationPath {
+		return fmt.Errorf("device verification_uri %q must use path %q", rawURI, deviceVerificationPath)
 	}
 
 	uriOrigin, err := CanonicalOrigin(u.Scheme + "://" + u.Host)
@@ -336,12 +332,6 @@ func ValidateDeviceVerificationURI(rawURI, canonicalOAuthOrigin string) error {
 	}
 
 	if allowedDashboard, ok := deviceDashboardOrigins[canonical]; ok && uriOrigin == allowedDashboard {
-		if u.Path != deviceVerificationPath || u.EscapedPath() != deviceVerificationPath {
-			return fmt.Errorf("dashboard device verification_uri %q must use path %q", rawURI, deviceVerificationPath)
-		}
-		if u.RawQuery != "" {
-			return fmt.Errorf("dashboard device verification_uri %q must not contain query parameters", rawURI)
-		}
 		return nil
 	}
 

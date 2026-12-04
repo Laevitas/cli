@@ -1,11 +1,8 @@
 package cmd
 
 import (
-	"net/http"
-
 	"github.com/spf13/cobra"
 
-	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/cmdutil"
 	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/output"
@@ -23,21 +20,12 @@ var logoutCmd = &cobra.Command{
 	Short: "Revoke your OAuth session and remove stored local tokens",
 	Long: `Revoke the stored OAuth access and refresh tokens for the active API
 origin via POST /oauth/revoke and remove the local 0600 OAuth token file from
-~/.config/laevitas/. If remote revocation fails, the local file is still deleted
-and a warning is reported.`,
+~/.config/laevitas/ (or browser tab sessionStorage). If remote revocation fails,
+the local session is still deleted and a warning is reported.`,
 	Example: `  laevitas logout
   laevitas logout -o json`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
-		if browser.Enabled {
-			return &cmdutil.CLIError{
-				CodeStr:    cmdutil.ErrCodeInvalidArgs,
-				StatusCode: http.StatusNotImplemented,
-				Message:    "OAuth logout is unavailable in the browser runtime.",
-				Suggestion: "Use `laevitas agent logout` in the browser terminal.",
-			}
-		}
-
 		cfg, err := cmdutil.LoadConfig()
 		if err != nil {
 			return err

@@ -16,11 +16,17 @@ import (
 )
 
 const (
-	// DefaultClientID is the public OAuth client ID for the Laevitas CLI.
+	// DefaultClientID is the public OAuth client ID for the native Laevitas CLI.
 	DefaultClientID = "laevitas-cli"
+
+	// BrowserClientID is the public OAuth client ID for the browser WebAssembly terminal.
+	BrowserClientID = "laevitas-terminal"
 
 	// DefaultScope requests market-data reads, AI assistant asks, and refresh tokens.
 	DefaultScope = "read ask offline_access"
+
+	// BrowserScope requests market-data reads and AI assistant asks for browser PKCE sessions.
+	BrowserScope = "read ask"
 
 	// DefaultHTTPTimeout caps discovery, token exchange, refresh, revoke, and userinfo calls.
 	DefaultHTTPTimeout = 15 * time.Second

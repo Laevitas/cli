@@ -47,15 +47,6 @@ GET /oauth/userinfo. Secrets and tokens are never printed.`,
   laevitas whoami -o json`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
-		if browser.Enabled {
-			return &cmdutil.CLIError{
-				CodeStr:    cmdutil.ErrCodeInvalidArgs,
-				StatusCode: http.StatusNotImplemented,
-				Message:    "whoami is unavailable in the browser runtime.",
-				Suggestion: "Use `laevitas agent account` or `laevitas doctor` in the browser terminal.",
-			}
-		}
-
 		cfg, err := cmdutil.LoadConfig()
 		if err != nil {
 			return err
@@ -222,6 +213,11 @@ func resolveWhoAmI(cmd *cobra.Command, cfg *internalConfig.Config) (*whoamiResul
 				_ = oauth.UpdateTokenMetadata(cmd.Context(), tok.Origin, res.Email, res.UserID, res.Plan)
 			}
 		}
+
+	case browser.Enabled && cfg.BrowserWallet != "":
+		res.AuthMethod = "wallet"
+		res.Source = "browser"
+		res.WalletAddress = cfg.BrowserWallet
 
 	case cfg.WalletKey != "":
 		res.AuthMethod = "wallet"

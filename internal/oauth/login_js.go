@@ -5,24 +5,41 @@ package oauth
 import (
 	"context"
 	"net/http"
+
+	"github.com/laevitas/cli/internal/browser"
 )
 
-// LoginBrowser is unavailable in the WebAssembly browser runtime.
-func LoginBrowser(_ context.Context, _ BrowserLoginOptions) (*Token, error) {
-	return nil, &AuthError{
-		CodeStr:    ErrCodeOAuthError,
-		StatusCode: http.StatusNotImplemented,
-		Message:    "OAuth browser login is unavailable in the browser WebAssembly build.",
-		Suggestion: "Install the native CLI from https://cli.laevitas.ch to use `laevitas login`.",
+// LoginBrowser initiates the browser PKCE redirect flow via the Web Terminal bridge.
+// Because top-level navigation hands control to /oauth/authorize and returns to
+// /oauth/callback, callers in browser mode should invoke browser.StartOAuthLogin
+// directly; this wrapper delegates to it for completeness.
+func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error) {
+	canonical, err := CanonicalOrigin(opts.Origin)
+	if err != nil {
+		return nil, err
 	}
+	if err := browser.StartOAuthLogin(ctx, canonical); err != nil {
+		return nil, &AuthError{
+			CodeStr:    ErrCodeOAuthError,
+			StatusCode: http.StatusBadGateway,
+			Message:    SanitizeTerminalText(err.Error()),
+			Suggestion: "Run `laevitas login` in the browser terminal to retry.",
+		}
+	}
+	return &Token{
+		Origin:   canonical,
+		ClientID: BrowserClientID,
+		Scope:    BrowserScope,
+	}, nil
 }
 
-// LoginDevice is unavailable in the WebAssembly browser runtime.
+// LoginDevice is unavailable in the WebAssembly browser runtime because the
+// browser terminal signs in directly via PKCE.
 func LoginDevice(_ context.Context, _ DeviceLoginOptions) (*Token, error) {
 	return nil, &AuthError{
 		CodeStr:    ErrCodeOAuthError,
 		StatusCode: http.StatusNotImplemented,
-		Message:    "OAuth device login is unavailable in the browser WebAssembly build.",
-		Suggestion: "Install the native CLI from https://cli.laevitas.ch to use `laevitas login --device`.",
+		Message:    "OAuth device-code login is unavailable in the browser terminal.",
+		Suggestion: "Run `laevitas login` directly in your browser, or install the native CLI from https://cli.laevitas.ch for `--device`.",
 	}
 }

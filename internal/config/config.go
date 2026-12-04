@@ -137,7 +137,8 @@ func Load() (*Config, error) {
 
 	if browser.Enabled {
 		// These credentials exist only in the browser tab and are never serialized.
-		cfg.APIKey, cfg.WalletKey, cfg.InternalToken, cfg.Auth = "", "", "", AuthTypeCredits
+		cfg.APIKey, cfg.WalletKey, cfg.InternalToken = "", "", ""
+		cfg.Auth = AuthTypeAuto
 		if session, ok := browser.Current(cfg.BaseURL); ok {
 			cfg.BrowserWallet, cfg.BrowserCreditToken = session.Wallet, session.CreditToken
 		}

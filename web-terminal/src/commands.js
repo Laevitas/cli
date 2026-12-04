@@ -21,8 +21,39 @@ export function validateArgs(args) {
   if (args.some(x => /^(?:0x)?[a-f0-9]{64}$/i.test(x)) || args.some(x => /(?:private.?key|seed.?phrase|wallet.?key)/i.test(x))) throw new Error('Keep private keys and seed phrases in your wallet. Use Connect wallet.');
   if (['config', 'wallet', 'update', 'dash', 'ws', 'watch'].includes(args[0]) ||
       (args[0] === 'agent' && ['pay', 'mcp', 'partner'].includes(args[1]))) throw new Error('This command needs the installed CLI: https://cli.laevitas.ch. The browser uses existing credits and never signs payments.');
-  if (args.length && !args[0].startsWith('-') && !['agent','analytics','futures','perps','options','spot','predictions','pred','pm','instruments','commands','doctor','version','help'].includes(args[0])) throw new Error('Unknown browser command. Run --help to see available commands.');
+  if (args.length && !args[0].startsWith('-') && !['login','logout','whoami','ask','agent','analytics','futures','perps','options','spot','predictions','pred','pm','instruments','commands','doctor','version','help'].includes(args[0])) throw new Error('Unknown browser command. Run --help to see available commands.');
   return args;
+}
+
+export function extractFlagValue(args, flagName) {
+  if (!Array.isArray(args)) return '';
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a === flagName && i + 1 < args.length) return args[i + 1];
+    if (a.startsWith(flagName + '=')) return a.slice(flagName.length + 1);
+  }
+  return '';
+}
+
+const VALUE_GLOBAL_FLAGS = new Set(['-o', '--output', '--exchange', '--base-url', '--width']);
+
+export function isAskCommand(args) {
+  if (!Array.isArray(args)) return false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a.startsWith('-')) {
+      if (!a.includes('=') && VALUE_GLOBAL_FLAGS.has(a)) i++;
+      continue;
+    }
+    return a === 'ask';
+  }
+  return false;
+}
+
+export function commandTimeoutMs(args) {
+  return isAskCommand(args) ? 300000 : 120000;
 }
 
 export function safeOutput(value) {
