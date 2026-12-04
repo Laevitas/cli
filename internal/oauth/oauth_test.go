@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -599,32 +600,27 @@ func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects cross-origin verification_uri and verification_uri_complete", func(t *testing.T) {
+	t.Run("rejects untrusted or query-bearing verification_uri", func(t *testing.T) {
 		for _, tc := range []struct {
-			name     string
-			uri      string
-			complete string
+			name string
+			uri  func(srvURL string) string
 		}{
-			{"cross-origin verification_uri", "https://evil.example/device", ""},
-			{"cross-origin verification_uri_complete", "", "https://evil.example/device?code=123"},
+			{"cross-origin verification_uri", func(_ string) string { return "https://evil.example/device" }},
+			{"dashboard URI on loopback origin", func(_ string) string { return "https://app.laevitas.ch/oauth/device" }},
+			{"verification_uri with user_code query", func(srvURL string) string { return srvURL + "/oauth/device?user_code=ABCD-1234" }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
 				var srv *httptest.Server
 				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/oauth/device/code" {
-						uri := tc.uri
-						if uri == "" {
-							uri = srv.URL + "/device"
-						}
 						w.Header().Set("Content-Type", "application/json")
 						_ = json.NewEncoder(w).Encode(map[string]any{
-							"device_code":               "dev-x",
-							"user_code":                 "ABCD-1234",
-							"verification_uri":          uri,
-							"verification_uri_complete": tc.complete,
-							"expires_in":                60,
-							"interval":                  1,
+							"device_code":      "dev-x",
+							"user_code":        "ABCD-1234",
+							"verification_uri": tc.uri(srv.URL),
+							"expires_in":       60,
+							"interval":         1,
 						})
 						return
 					}
@@ -1335,4 +1331,251 @@ func TestClampDeviceTimingAndSlowDownCap(t *testing.T) {
 	if tok.AccessToken != "capped-access" {
 		t.Fatalf("unexpected token: %+v", tok)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonHTTPResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestValidateDeviceVerificationURI(t *testing.T) {
+	validCases := []struct {
+		name   string
+		uri    string
+		origin string
+	}{
+		{"prod dashboard for prod api", "https://app.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
+		{"dev dashboard for dev api", "https://app.devitas.ch/oauth/device", "https://apiv2.devitas.ch"},
+		{"normalized case and default port", "https://APP.LAEVITAS.CH:443/oauth/device", "https://APIV2.LAEVITAS.CH/"},
+		{"canonical prod api origin", "https://apiv2.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
+		{"canonical dev api origin", "https://apiv2.devitas.ch/oauth/device", "https://apiv2.devitas.ch"},
+		{"loopback origin for unit tests", "http://127.0.0.1:12345/device", "http://127.0.0.1:12345"},
+	}
+	for _, tc := range validCases {
+		t.Run("accepts/"+tc.name, func(t *testing.T) {
+			if err := ValidateDeviceVerificationURI(tc.uri, tc.origin); err != nil {
+				t.Fatalf("ValidateDeviceVerificationURI(%q, %q) unexpected error: %v", tc.uri, tc.origin, err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name   string
+		uri    string
+		origin string
+	}{
+		{"cross-env dev dashboard for prod api", "https://app.devitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
+		{"cross-env prod dashboard for dev api", "https://app.laevitas.ch/oauth/device", "https://apiv2.devitas.ch"},
+		{"untrusted host for prod", "https://evil.example/oauth/device", "https://apiv2.laevitas.ch"},
+		{"untrusted host for dev", "https://evil.example/oauth/device", "https://apiv2.devitas.ch"},
+		{"lookalike subdomain host", "https://app.laevitas.ch.evil.example/oauth/device", "https://apiv2.laevitas.ch"},
+		{"non-default port on dashboard", "https://app.laevitas.ch:8443/oauth/device", "https://apiv2.laevitas.ch"},
+		{"user_code query param on prod dashboard", "https://app.laevitas.ch/oauth/device?user_code=ABCD-1234", "https://apiv2.laevitas.ch"},
+		{"uppercase USER_CODE query param on dev dashboard", "https://app.devitas.ch/oauth/device?USER_CODE=ABCD-1234", "https://apiv2.devitas.ch"},
+		{"user_code query param on canonical api", "https://apiv2.laevitas.ch/oauth/device?user_code=ABCD-1234", "https://apiv2.laevitas.ch"},
+		{"arbitrary query param on dashboard", "https://app.laevitas.ch/oauth/device?next=https://evil.example", "https://apiv2.laevitas.ch"},
+		{"wrong path on dashboard", "https://app.laevitas.ch/other", "https://apiv2.laevitas.ch"},
+		{"trailing slash on dashboard", "https://app.laevitas.ch/oauth/device/", "https://apiv2.laevitas.ch"},
+		{"encoded slash in dashboard path", "https://app.laevitas.ch/oauth%2Fdevice", "https://apiv2.laevitas.ch"},
+		{"http prod dashboard", "http://app.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
+		{"http dev dashboard", "http://app.devitas.ch/oauth/device", "https://apiv2.devitas.ch"},
+		{"http prod api", "http://apiv2.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
+		{"loopback URI for prod api", "http://127.0.0.1:8080/oauth/device", "https://apiv2.laevitas.ch"},
+		{"embedded credentials on dashboard", "https://user:pass@app.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
+		{"embedded credentials on api", "https://user@apiv2.laevitas.ch/oauth/device", "https://apiv2.laevitas.ch"},
+		{"fragment on dashboard", "https://app.laevitas.ch/oauth/device#frag", "https://apiv2.laevitas.ch"},
+		{"empty URI", "", "https://apiv2.laevitas.ch"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("rejects/"+tc.name, func(t *testing.T) {
+			if err := ValidateDeviceVerificationURI(tc.uri, tc.origin); err == nil {
+				t.Fatalf("expected ValidateDeviceVerificationURI(%q, %q) to fail", tc.uri, tc.origin)
+			}
+		})
+	}
+}
+
+func TestLoginDeviceDashboardVerificationURIAndSingleStepInstructions(t *testing.T) {
+	t.Run("succeeds with dashboard verification_uri and prints single-step instructions", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+		const origin = "https://apiv2.laevitas.ch"
+		const dashboardURI = "https://app.laevitas.ch/oauth/device"
+		const userCode = "WXYZ-5678"
+
+		polls := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Scheme+"://"+r.URL.Host != origin {
+					t.Errorf("unexpected request host: %s", r.URL.String())
+					return jsonHTTPResponse(http.StatusBadRequest, `{}`), nil
+				}
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server":
+					return jsonHTTPResponse(http.StatusOK, `{
+						"issuer": "https://apiv2.laevitas.ch",
+						"device_authorization_endpoint": "https://apiv2.laevitas.ch/oauth/device/code",
+						"token_endpoint": "https://apiv2.laevitas.ch/oauth/token",
+						"userinfo_endpoint": "https://apiv2.laevitas.ch/oauth/userinfo"
+					}`), nil
+				case "/oauth/device/code":
+					return jsonHTTPResponse(http.StatusOK, `{
+						"device_code": "dev-code-dashboard",
+						"user_code": "WXYZ-5678",
+						"verification_uri": "https://app.laevitas.ch/oauth/device",
+						"expires_in": 600,
+						"interval": 5
+					}`), nil
+				case "/oauth/token":
+					polls++
+					if polls == 1 {
+						return jsonHTTPResponse(http.StatusBadRequest, `{"error":"authorization_pending"}`), nil
+					}
+					return jsonHTTPResponse(http.StatusOK, `{
+						"access_token": "dashboard-access-tok",
+						"refresh_token": "dashboard-refresh-tok",
+						"scope": "read ask offline_access",
+						"expires_in": 3600
+					}`), nil
+				case "/oauth/userinfo":
+					return jsonHTTPResponse(http.StatusOK, `{
+						"sub": "usr-dash",
+						"email": "dash@laevitas.ch",
+						"plan": "pro"
+					}`), nil
+				default:
+					return jsonHTTPResponse(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+
+		var gotPrompt DeviceCodePrompt
+		var instructions string
+		tok, err := LoginDevice(context.Background(), DeviceLoginOptions{
+			Origin:     origin,
+			HTTPClient: client,
+			OnPrompt: func(p DeviceCodePrompt) {
+				gotPrompt = p
+				instructions = p.FormatInstructions("", "")
+			},
+			Sleep: func(_ context.Context, _ time.Duration) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("LoginDevice failed: %v", err)
+		}
+		if gotPrompt.Origin != origin || gotPrompt.VerificationURI != dashboardURI || gotPrompt.UserCode != userCode {
+			t.Fatalf("unexpected prompt: %+v", gotPrompt)
+		}
+		wantMain := "Open " + dashboardURI + " in your browser and enter code: " + userCode
+		if !strings.Contains(instructions, wantMain) {
+			t.Fatalf("instructions %q missing %q", instructions, wantMain)
+		}
+		wantFallback := origin + "/oauth/device"
+		if !strings.Contains(instructions, wantFallback) {
+			t.Fatalf("instructions %q missing API key fallback %q", instructions, wantFallback)
+		}
+		if strings.Contains(instructions, "user_code=") || strings.Contains(instructions, "Direct link") {
+			t.Fatalf("instructions must not print a prefilled verification_uri_complete: %q", instructions)
+		}
+		for _, field := range strings.Fields(instructions) {
+			if strings.HasPrefix(field, "http://") || strings.HasPrefix(field, "https://") {
+				if strings.Contains(field, userCode) || strings.Contains(field, "?") {
+					t.Fatalf("URL %q in instructions must not embed user code or query params", field)
+				}
+			}
+		}
+		if tok.AccessToken != "dashboard-access-tok" || tok.Email != "dash@laevitas.ch" {
+			t.Fatalf("unexpected token: %+v", tok)
+		}
+		if !HasToken(origin) {
+			t.Fatal("expected token to be persisted for prod origin")
+		}
+	})
+
+	t.Run("ignores legacy verification_uri_complete and never embeds code in printed URLs", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server":
+					return jsonHTTPResponse(http.StatusNotFound, `{}`), nil
+				case "/oauth/device/code":
+					return jsonHTTPResponse(http.StatusOK, `{
+						"device_code": "dev-legacy",
+						"user_code": "LEAK-9999",
+						"verification_uri": "https://app.devitas.ch/oauth/device",
+						"verification_uri_complete": "https://app.devitas.ch/oauth/device?user_code=LEAK-9999",
+						"expires_in": 300,
+						"interval": 5
+					}`), nil
+				case "/oauth/token":
+					return jsonHTTPResponse(http.StatusOK, `{"access_token":"dev-tok","refresh_token":"dev-ref","expires_in":3600}`), nil
+				case "/oauth/userinfo":
+					return jsonHTTPResponse(http.StatusOK, `{"email":"dev@laevitas.ch"}`), nil
+				default:
+					return jsonHTTPResponse(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+
+		var instructions string
+		_, err := LoginDevice(context.Background(), DeviceLoginOptions{
+			Origin:     "https://apiv2.devitas.ch",
+			HTTPClient: client,
+			OnPrompt: func(p DeviceCodePrompt) {
+				instructions = p.FormatInstructions("", "")
+			},
+			Sleep: func(_ context.Context, _ time.Duration) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("LoginDevice failed: %v", err)
+		}
+		if strings.Contains(instructions, "user_code=") {
+			t.Fatalf("instructions leaked verification_uri_complete: %q", instructions)
+		}
+		if !strings.Contains(instructions, "https://app.devitas.ch/oauth/device") || !strings.Contains(instructions, "https://apiv2.devitas.ch/oauth/device") {
+			t.Fatalf("instructions missing expected dev URLs: %q", instructions)
+		}
+	})
+
+	t.Run("rejects cross-environment dashboard verification_uri", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server":
+					return jsonHTTPResponse(http.StatusNotFound, `{}`), nil
+				case "/oauth/device/code":
+					return jsonHTTPResponse(http.StatusOK, `{
+						"device_code": "dev-cross",
+						"user_code": "XENV-1111",
+						"verification_uri": "https://app.devitas.ch/oauth/device",
+						"expires_in": 300,
+						"interval": 5
+					}`), nil
+				default:
+					return jsonHTTPResponse(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+
+		if _, err := LoginDevice(context.Background(), DeviceLoginOptions{
+			Origin:     "https://apiv2.laevitas.ch",
+			HTTPClient: client,
+			Sleep:      func(_ context.Context, _ time.Duration) error { return nil },
+		}); err == nil {
+			t.Fatal("expected LoginDevice to reject cross-environment dashboard verification_uri")
+		}
+	})
 }

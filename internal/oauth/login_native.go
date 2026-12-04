@@ -280,6 +280,74 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 	return finalizeLoginToken(ctx, canonical, clientID, scope, tr, opts.HTTPClient)
 }
 
+// deviceDashboardOrigins maps a canonical Laevitas OAuth API origin to the
+// single matching Laevitas web dashboard origin allowed for device verification_uri.
+var deviceDashboardOrigins = map[string]string{
+	"https://apiv2.laevitas.ch": "https://app.laevitas.ch",
+	"https://apiv2.devitas.ch":  "https://app.devitas.ch",
+}
+
+const deviceVerificationPath = "/oauth/device"
+
+// ValidateDeviceVerificationURI validates the RFC 8628 verification_uri returned
+// by the device authorization endpoint.
+//
+// It allows either the canonical OAuth origin itself (backwards compatibility
+// and loopback unit tests) or the exact matching Laevitas dashboard origin
+// (https://app.laevitas.ch for https://apiv2.laevitas.ch, or
+// https://app.devitas.ch for https://apiv2.devitas.ch) strictly at path
+// /oauth/device with no query parameters.
+//
+// It strictly rejects cross-environment mismatches, arbitrary third-party hosts,
+// non-HTTPS non-loopback URLs, embedded credentials, fragments, and any
+// user_code query parameter.
+func ValidateDeviceVerificationURI(rawURI, canonicalOAuthOrigin string) error {
+	canonical, err := CanonicalOrigin(canonicalOAuthOrigin)
+	if err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(rawURI)
+	if trimmed == "" {
+		return fmt.Errorf("invalid device verification_uri %q", rawURI)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.Opaque != "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("invalid device verification_uri %q", rawURI)
+	}
+	if u.RawQuery != "" {
+		q, parseErr := url.ParseQuery(u.RawQuery)
+		if parseErr != nil {
+			return fmt.Errorf("invalid query in device verification_uri %q", rawURI)
+		}
+		for k := range q {
+			if strings.EqualFold(k, "user_code") {
+				return fmt.Errorf("device verification_uri %q must not contain a user_code query parameter", rawURI)
+			}
+		}
+	}
+
+	uriOrigin, err := CanonicalOrigin(u.Scheme + "://" + u.Host)
+	if err != nil {
+		return fmt.Errorf("invalid device verification_uri %q: %w", rawURI, err)
+	}
+
+	if uriOrigin == canonical {
+		return nil
+	}
+
+	if allowedDashboard, ok := deviceDashboardOrigins[canonical]; ok && uriOrigin == allowedDashboard {
+		if u.Path != deviceVerificationPath || u.EscapedPath() != deviceVerificationPath {
+			return fmt.Errorf("dashboard device verification_uri %q must use path %q", rawURI, deviceVerificationPath)
+		}
+		if u.RawQuery != "" {
+			return fmt.Errorf("dashboard device verification_uri %q must not contain query parameters", rawURI)
+		}
+		return nil
+	}
+
+	return fmt.Errorf("device verification_uri %q origin %q is not allowed for OAuth origin %q", rawURI, uriOrigin, canonical)
+}
+
 // LoginDevice executes the RFC 8628 OAuth 2.0 Device Authorization Grant flow
 // for headless, SSH, or CI environments without a local browser.
 func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
@@ -318,14 +386,13 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 	}
 
 	var devResp struct {
-		DeviceCode              string `json:"device_code"`
-		UserCode                string `json:"user_code"`
-		VerificationURI         string `json:"verification_uri"`
-		VerificationURIComplete string `json:"verification_uri_complete"`
-		ExpiresIn               int    `json:"expires_in"`
-		Interval                int    `json:"interval"`
-		Error                   string `json:"error"`
-		ErrorDescription        string `json:"error_description"`
+		DeviceCode       string `json:"device_code"`
+		UserCode         string `json:"user_code"`
+		VerificationURI  string `json:"verification_uri"`
+		ExpiresIn        int    `json:"expires_in"`
+		Interval         int    `json:"interval"`
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
 	}
 	if err := json.Unmarshal(body, &devResp); err != nil {
 		return nil, fmt.Errorf("decoding device authorization response: %w", err)
@@ -337,14 +404,16 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 			Message:    fmt.Sprintf("Device authorization error (%s): %s", errCode, SanitizeTerminalText(devResp.ErrorDescription)),
 		}
 	}
-	if strings.TrimSpace(devResp.DeviceCode) == "" || strings.TrimSpace(devResp.UserCode) == "" || strings.TrimSpace(devResp.VerificationURI) == "" {
+	verificationURI := strings.TrimSpace(devResp.VerificationURI)
+	userCode := SanitizeTerminalText(devResp.UserCode)
+	if strings.TrimSpace(devResp.DeviceCode) == "" || userCode == "" || verificationURI == "" {
 		return nil, &AuthError{
 			CodeStr:    ErrCodeOAuthError,
 			StatusCode: status,
 			Message:    "Device authorization response missing required fields (device_code, user_code, verification_uri).",
 		}
 	}
-	if err := ValidateEndpointForOrigin(devResp.VerificationURI, canonical); err != nil {
+	if err := ValidateDeviceVerificationURI(verificationURI, canonical); err != nil {
 		return nil, &AuthError{
 			CodeStr:    ErrCodeOAuthError,
 			StatusCode: http.StatusBadGateway,
@@ -352,26 +421,16 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 			Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
 		}
 	}
-	if strings.TrimSpace(devResp.VerificationURIComplete) != "" {
-		if err := ValidateEndpointForOrigin(devResp.VerificationURIComplete, canonical); err != nil {
-			return nil, &AuthError{
-				CodeStr:    ErrCodeOAuthError,
-				StatusCode: http.StatusBadGateway,
-				Message:    SanitizeTerminalText(err.Error()),
-				Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
-			}
-		}
-	}
 
 	interval, expiry := clampDeviceTiming(devResp.Interval, devResp.ExpiresIn)
 
 	if opts.OnPrompt != nil {
 		opts.OnPrompt(DeviceCodePrompt{
-			VerificationURI:         devResp.VerificationURI,
-			VerificationURIComplete: devResp.VerificationURIComplete,
-			UserCode:                SanitizeTerminalText(devResp.UserCode),
-			ExpiresIn:               int(expiry / time.Second),
-			Interval:                int(interval / time.Second),
+			Origin:          canonical,
+			VerificationURI: verificationURI,
+			UserCode:        userCode,
+			ExpiresIn:       int(expiry / time.Second),
+			Interval:        int(interval / time.Second),
 		})
 	}
 

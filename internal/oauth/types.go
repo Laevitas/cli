@@ -202,11 +202,34 @@ type BrowserLoginOptions struct {
 
 // DeviceCodePrompt carries the verification URL and short user code for headless login.
 type DeviceCodePrompt struct {
-	VerificationURI         string `json:"verification_uri"`
-	VerificationURIComplete string `json:"verification_uri_complete,omitempty"`
-	UserCode                string `json:"user_code"`
-	ExpiresIn               int    `json:"expires_in"`
-	Interval                int    `json:"interval"`
+	Origin          string `json:"origin,omitempty"`
+	VerificationURI string `json:"verification_uri"`
+	UserCode        string `json:"user_code"`
+	ExpiresIn       int    `json:"expires_in"`
+	Interval        int    `json:"interval"`
+}
+
+// APIKeyFallbackURI returns the canonical API-hosted device verification URL
+// (<origin>/oauth/device) for users who prefer signing in with an API key.
+func (p DeviceCodePrompt) APIKeyFallbackURI() string {
+	origin := strings.TrimRight(strings.TrimSpace(p.Origin), "/")
+	if origin == "" {
+		return ""
+	}
+	return origin + "/oauth/device"
+}
+
+// FormatInstructions renders clean single-step CLI device login instructions
+// without ever embedding the user code in a URL.
+func (p DeviceCodePrompt) FormatInstructions(codeStart, codeEnd string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n  Open %s in your browser and enter code: %s%s%s\n",
+		p.VerificationURI, codeStart, p.UserCode, codeEnd)
+	if fallback := p.APIKeyFallbackURI(); fallback != "" && !strings.EqualFold(p.VerificationURI, fallback) {
+		fmt.Fprintf(&b, "  Signing in with an API key instead? Use %s\n", fallback)
+	}
+	b.WriteString("  Waiting for authorization...\n")
+	return b.String()
 }
 
 // DeviceLoginOptions configures the RFC 8628 device authorization flow.
