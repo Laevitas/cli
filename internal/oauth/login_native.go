@@ -17,6 +17,43 @@ import (
 	"time"
 )
 
+const (
+	minDeviceInterval     = 1 * time.Second
+	maxDeviceInterval     = 60 * time.Second
+	defaultDeviceInterval = 5 * time.Second
+	minDeviceExpiry       = 30 * time.Second
+	maxDeviceExpiry       = 30 * time.Minute
+	defaultDeviceExpiry   = 10 * time.Minute
+)
+
+func clampDeviceTiming(intervalSec, expiresInSec int) (time.Duration, time.Duration) {
+	var interval time.Duration
+	if intervalSec <= 0 {
+		interval = defaultDeviceInterval
+	} else {
+		interval = time.Duration(intervalSec) * time.Second
+		if interval < minDeviceInterval {
+			interval = minDeviceInterval
+		} else if interval > maxDeviceInterval {
+			interval = maxDeviceInterval
+		}
+	}
+
+	var expiry time.Duration
+	if expiresInSec <= 0 {
+		expiry = defaultDeviceExpiry
+	} else {
+		expiry = time.Duration(expiresInSec) * time.Second
+		if expiry < minDeviceExpiry {
+			expiry = minDeviceExpiry
+		} else if expiry > maxDeviceExpiry {
+			expiry = maxDeviceExpiry
+		}
+	}
+
+	return interval, expiry
+}
+
 const callbackSuccessHTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Laevitas CLI — Signed In</title>
 <style>body{font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:12vh auto;padding:0 20px;color:#111}h1{font-size:1.3rem}p{color:#444;line-height:1.5}</style>
@@ -326,22 +363,15 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 		}
 	}
 
-	intervalSecs := devResp.Interval
-	if intervalSecs <= 0 {
-		intervalSecs = 5
-	}
-	expiresIn := devResp.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 600
-	}
+	interval, expiry := clampDeviceTiming(devResp.Interval, devResp.ExpiresIn)
 
 	if opts.OnPrompt != nil {
 		opts.OnPrompt(DeviceCodePrompt{
 			VerificationURI:         devResp.VerificationURI,
 			VerificationURIComplete: devResp.VerificationURIComplete,
 			UserCode:                SanitizeTerminalText(devResp.UserCode),
-			ExpiresIn:               expiresIn,
-			Interval:                intervalSecs,
+			ExpiresIn:               int(expiry / time.Second),
+			Interval:                int(interval / time.Second),
 		})
 	}
 
@@ -353,8 +383,7 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 	const maxConsecutiveTransient = 3
 	consecutiveTransient := 0
 
-	interval := time.Duration(intervalSecs) * time.Second
-	deadline := time.Now().Add(time.Duration(expiresIn) * time.Second)
+	deadline := time.Now().Add(expiry)
 
 	for {
 		remaining := time.Until(deadline)
@@ -424,6 +453,9 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 			continue
 		case "slow_down":
 			interval += 5 * time.Second
+			if interval > maxDeviceInterval {
+				interval = maxDeviceInterval
+			}
 			continue
 		case "expired_token":
 			return nil, &AuthError{

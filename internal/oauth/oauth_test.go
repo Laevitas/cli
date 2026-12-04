@@ -1256,3 +1256,83 @@ func TestUpdateTokenMetadataPreservesRotatedTokensAndRespectsLogout(t *testing.T
 		t.Fatal("UpdateTokenMetadata must not resurrect a logged-out token file")
 	}
 }
+
+func TestClampDeviceTimingAndSlowDownCap(t *testing.T) {
+	cases := []struct {
+		name         string
+		inInterval   int
+		inExpiry     int
+		wantInterval time.Duration
+		wantExpiry   time.Duration
+	}{
+		{"defaults for zero", 0, 0, 5 * time.Second, 10 * time.Minute},
+		{"defaults for negative", -5, -10, 5 * time.Second, 10 * time.Minute},
+		{"clamps tiny expiry up to 30s", 1, 5, 1 * time.Second, 30 * time.Second},
+		{"clamps oversized interval and expiry", 9999, 999999, 60 * time.Second, 30 * time.Minute},
+		{"preserves normal bounds", 7, 300, 7 * time.Second, 300 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotInt, gotExp := clampDeviceTiming(tc.inInterval, tc.inExpiry)
+			if gotInt != tc.wantInterval || gotExp != tc.wantExpiry {
+				t.Fatalf("clampDeviceTiming(%d, %d) = (%v, %v), want (%v, %v)",
+					tc.inInterval, tc.inExpiry, gotInt, gotExp, tc.wantInterval, tc.wantExpiry)
+			}
+		})
+	}
+
+	// Verify LoginDevice clamps oversized server interval/expires_in and caps slow_down at 60s.
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	polls := 0
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/device/code":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-cap",
+				"user_code":        "CAPS-9999",
+				"verification_uri": srv.URL + "/device",
+				"expires_in":       999999,
+				"interval":         9999,
+			})
+		case "/oauth/token":
+			polls++
+			w.Header().Set("Content-Type", "application/json")
+			if polls == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"slow_down"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"capped-access","refresh_token":"capped-refresh","expires_in":3600}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var gotPrompt DeviceCodePrompt
+	var sleeps []time.Duration
+	tok, err := LoginDevice(context.Background(), DeviceLoginOptions{
+		Origin: srv.URL,
+		OnPrompt: func(p DeviceCodePrompt) {
+			gotPrompt = p
+		},
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("LoginDevice failed: %v", err)
+	}
+	if gotPrompt.Interval != 60 || gotPrompt.ExpiresIn != 1800 {
+		t.Fatalf("expected clamped prompt (60s, 1800s), got %+v", gotPrompt)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 60*time.Second || sleeps[1] != 60*time.Second {
+		t.Fatalf("expected capped 60s sleeps even after slow_down, got %v", sleeps)
+	}
+	if tok.AccessToken != "capped-access" {
+		t.Fatalf("unexpected token: %+v", tok)
+	}
+}
