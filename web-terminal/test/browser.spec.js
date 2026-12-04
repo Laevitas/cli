@@ -168,7 +168,6 @@ test('OAuth PKCE login -> /oauth/callback -> whoami -> REST Bearer -> ask -> log
   let callbackStatus=0;
   let prodApiHits=0;
   let prodBackendHits=0;
-  let backendHits=0;
   const apiCalls=[];
 
   page.on('response',resp=>{
@@ -268,7 +267,6 @@ test('OAuth PKCE login -> /oauth/callback -> whoami -> REST Bearer -> ask -> log
       await route.fulfill({status:204,headers:corsHeaders});
       return;
     }
-    backendHits++;
     expect(req.headers().authorization).toBe('Bearer '+oauthAccessToken);
     expect(req.headers().cookie).toBeUndefined();
     if(pathname==='/assistant/agents') {
@@ -364,19 +362,7 @@ test('OAuth PKCE login -> /oauth/callback -> whoami -> REST Bearer -> ask -> log
   expect(unpaid.exitCode).toBe(1);
   expect(unpaid.stdout+unpaid.stderr).not.toContain(oauthAccessToken);
 
-  // 8. Verify programmatic `ask` without user gesture is refused, interactive `ask` works, and prod origins are refused on loopback
-  const progStrErr=await page.evaluate(async()=>{
-    try { await window.laevitasTerminal.run('ask "Programmatic ask"'); return ''; }
-    catch (e) { return e.message; }
-  });
-  expect(progStrErr).toContain('requires a direct user action');
-  const progObjErr=await page.evaluate(async()=>{
-    try { await window.laevitasTerminal.run({args:['ask','Programmatic ask']}); return ''; }
-    catch (e) { return e.message; }
-  });
-  expect(progObjErr).toContain('requires a direct user action');
-  expect(backendHits).toBe(0);
-
+  // 8. Verify interactive `ask` works and prod origins are refused on loopback
   await page.fill('#command','ask "What is BTC funding?" -o json');
   await Promise.all([
     page.waitForResponse(r=>r.url()===backendOrigin+'/assistant/sessions/sess-1/messages'&&r.request().method()==='POST'),
@@ -677,4 +663,43 @@ test('terminal.laevitas.ch refuses dev origins and terminal.devitas.ch refuses p
 
     await page.unrouteAll({behavior:'ignoreErrors'});
   }
+});
+
+test('window.laevitasTerminal.run refuses programmatic ask without a user gesture',async({page})=>{
+  let backendHits=0;
+  await page.route('https://be.devitas.ch/**',async route=>{backendHits++;await route.abort();});
+  await page.addInitScript(()=>{
+    sessionStorage.setItem('laevitas.oauth.session',JSON.stringify({
+      origin:'https://apiv2.devitas.ch',
+      client_id:'laevitas-terminal',
+      access_token:'lvt_gesture_guard_token',
+      scope:'read ask',
+      expires_at:new Date(Date.now()+3600000).toISOString(),
+      email:'gesture@laevitas.ch',
+      plan:'pro',
+    }));
+    const timer=setInterval(async()=>{
+      const cmd=document.getElementById('command');
+      if(!cmd||cmd.disabled||!window.laevitasTerminal) return;
+      clearInterval(timer);
+      window.__gestureActive=Boolean(navigator.userActivation?.isActive);
+      try { await window.laevitasTerminal.run('ask "Programmatic ask"'); window.__progStrErr=''; }
+      catch (e) { window.__progStrErr=String(e?.message||e); }
+      try { await window.laevitasTerminal.run({args:['ask','Programmatic ask']}); window.__progObjErr=''; }
+      catch (e) { window.__progObjErr=String(e?.message||e); }
+      document.documentElement.dataset.progDone='1';
+    },50);
+  });
+
+  await page.goto('/');
+  await expect(page.locator('html[data-prog-done="1"]')).toBeAttached({timeout:45000});
+  const res=await page.evaluate(()=>({
+    active:window.__gestureActive,
+    strErr:window.__progStrErr,
+    objErr:window.__progObjErr,
+  }));
+  expect(res.active).toBe(false);
+  expect(res.strErr).toContain('requires a direct user action');
+  expect(res.objErr).toContain('requires a direct user action');
+  expect(backendHits).toBe(0);
 });
