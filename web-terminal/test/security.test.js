@@ -4,7 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkedChallenge } from '../src/wallet.js';
-import { commandTimeoutMs, extractFlagValue, parseCommand, validateArgs, safeOutput } from '../src/commands.js';
+import { commandTimeoutMs, extractFlagValue, isAskCommand, parseCommand, validateArgs, safeOutput } from '../src/commands.js';
 import {
   OAUTH_CLIENT_ID,
   OAUTH_SCOPES,
@@ -20,6 +20,7 @@ import {
   discoverOAuthEndpoints,
   exchangeAuthorizationCode,
   generatePKCEAndState,
+  isAllowedBackendOrigin,
   isAllowedOAuthOrigin,
   loadOAuthSession,
   redirectUriForOrigin,
@@ -64,6 +65,9 @@ test('commands are argv, never a shell, and reject pasted secrets and local-only
   assert.deepEqual(parseCommand('ask "What is BTC funding?"'), ['ask','What is BTC funding?']);
   assert.equal(extractFlagValue(['--base-url', 'https://apiv2.devitas.ch', 'login'], '--base-url'), 'https://apiv2.devitas.ch');
   assert.equal(extractFlagValue(['login', '--base-url=https://apiv2.devitas.ch'], '--base-url'), 'https://apiv2.devitas.ch');
+  assert.equal(isAskCommand(['ask', 'What is BTC funding?']), true);
+  assert.equal(isAskCommand(['-o', 'json', '--base-url', 'https://apiv2.laevitas.ch', 'ask', 'hello']), true);
+  assert.equal(isAskCommand(['perps', 'carry', 'BTC-PERPETUAL']), false);
   assert.equal(commandTimeoutMs(['ask', 'What is BTC funding?']), 300000);
   assert.equal(commandTimeoutMs(['-o', 'json', '--base-url', 'https://apiv2.laevitas.ch', 'ask', 'hello']), 300000);
   assert.equal(commandTimeoutMs(['perps', 'carry', 'BTC-PERPETUAL']), 120000);
@@ -152,6 +156,16 @@ test('OAuth PKCE S256, state constant-time check, origin mapping, and single-use
     apiOrigin: 'https://apiv2.devitas.ch',
     backendOrigin: 'https://be.devitas.ch',
   });
+  assert.deepEqual(defaultOriginsForHost('127.0.0.1'), {
+    dev: true,
+    apiOrigin: 'https://apiv2.devitas.ch',
+    backendOrigin: 'https://be.devitas.ch',
+  });
+  assert.deepEqual(defaultOriginsForHost('localhost'), {
+    dev: true,
+    apiOrigin: 'https://apiv2.devitas.ch',
+    backendOrigin: 'https://be.devitas.ch',
+  });
   assert.equal(backendOriginForAPI('https://apiv2.laevitas.ch'), 'https://be.laevitas.ch');
   assert.equal(backendOriginForAPI('https://apiv2.devitas.ch'), 'https://be.devitas.ch');
   assert.equal(canonicalOrigin('https://APIV2.Laevitas.CH.:443/'), 'https://apiv2.laevitas.ch');
@@ -159,11 +173,35 @@ test('OAuth PKCE S256, state constant-time check, origin mapping, and single-use
   assert.throws(() => canonicalOrigin('https://user@apiv2.laevitas.ch'));
   assert.throws(() => canonicalOrigin('https://apiv2.laevitas.ch/api'));
 
+  // Strict per-environment pinning:
+  // 1. terminal.laevitas.ch -> ONLY apiv2.laevitas.ch / be.laevitas.ch
   assert.equal(isAllowedOAuthOrigin('https://apiv2.laevitas.ch', { hostname: 'terminal.laevitas.ch' }), true);
-  assert.equal(isAllowedOAuthOrigin('https://apiv2.devitas.ch', { hostname: 'terminal.laevitas.ch' }), true);
-  assert.equal(isAllowedOAuthOrigin('https://evil.example', { hostname: 'terminal.laevitas.ch' }), false);
+  assert.equal(isAllowedOAuthOrigin('https://apiv2.devitas.ch', { hostname: 'terminal.laevitas.ch' }), false);
   assert.equal(isAllowedOAuthOrigin('http://127.0.0.1:8080', { hostname: 'terminal.laevitas.ch' }), false);
+  assert.equal(isAllowedOAuthOrigin('https://evil.example', { hostname: 'terminal.laevitas.ch' }), false);
+  assert.equal(isAllowedBackendOrigin('https://be.laevitas.ch', { hostname: 'terminal.laevitas.ch' }), true);
+  assert.equal(isAllowedBackendOrigin('https://be.devitas.ch', { hostname: 'terminal.laevitas.ch' }), false);
+  assert.equal(isAllowedBackendOrigin('http://127.0.0.1:8080', { hostname: 'terminal.laevitas.ch' }), false);
+
+  // 2. terminal.devitas.ch -> ONLY apiv2.devitas.ch / be.devitas.ch
+  assert.equal(isAllowedOAuthOrigin('https://apiv2.devitas.ch', { hostname: 'terminal.devitas.ch' }), true);
+  assert.equal(isAllowedOAuthOrigin('https://apiv2.laevitas.ch', { hostname: 'terminal.devitas.ch' }), false);
+  assert.equal(isAllowedOAuthOrigin('http://127.0.0.1:8080', { hostname: 'terminal.devitas.ch' }), false);
+  assert.equal(isAllowedBackendOrigin('https://be.devitas.ch', { hostname: 'terminal.devitas.ch' }), true);
+  assert.equal(isAllowedBackendOrigin('https://be.laevitas.ch', { hostname: 'terminal.devitas.ch' }), false);
+  assert.equal(isAllowedBackendOrigin('http://127.0.0.1:8080', { hostname: 'terminal.devitas.ch' }), false);
+
+  // 3. loopback -> dev + loopback ONLY (NEVER prod apiv2.laevitas.ch / be.laevitas.ch)
+  assert.equal(isAllowedOAuthOrigin('https://apiv2.devitas.ch', { hostname: '127.0.0.1' }), true);
   assert.equal(isAllowedOAuthOrigin('http://127.0.0.1:8080', { hostname: '127.0.0.1' }), true);
+  assert.equal(isAllowedOAuthOrigin('http://localhost:8080', { hostname: 'localhost' }), true);
+  assert.equal(isAllowedOAuthOrigin('https://apiv2.laevitas.ch', { hostname: '127.0.0.1' }), false);
+  assert.equal(isAllowedOAuthOrigin('https://apiv2.laevitas.ch', { hostname: 'localhost' }), false);
+  assert.equal(isAllowedBackendOrigin('https://be.devitas.ch', { hostname: '127.0.0.1' }), true);
+  assert.equal(isAllowedBackendOrigin('http://127.0.0.1:8080', { hostname: '127.0.0.1' }), true);
+  assert.equal(isAllowedBackendOrigin('https://be.laevitas.ch', { hostname: '127.0.0.1' }), false);
+  assert.equal(isAllowedBackendOrigin('https://be.laevitas.ch', { hostname: 'localhost' }), false);
+
   assert.equal(redirectUriForOrigin('https://terminal.laevitas.ch'), 'https://terminal.laevitas.ch/oauth/callback');
 
   const p1 = await generatePKCEAndState();

@@ -1,5 +1,5 @@
 import { agentRequest, connectWallet, discoverWallets } from './wallet.js';
-import { commandTimeoutMs, extractFlagValue, parseCommand, safeOutput, validateArgs } from './commands.js';
+import { commandTimeoutMs, extractFlagValue, isAskCommand, parseCommand, safeOutput, validateArgs } from './commands.js';
 import {
   backendOriginForAPI,
   canonicalOrigin,
@@ -7,11 +7,14 @@ import {
   consumePendingTransaction,
   defaultOriginsForHost,
   exchangeAuthorizationCode,
+  isAllowedBackendOrigin,
   isAllowedOAuthOrigin,
+  isLoopbackHost,
   loadOAuthSession,
   prepareOAuthLogin,
   redirectUriForOrigin,
   revokeOAuthSession,
+  sanitizeOAuthText,
   saveOAuthSession,
 } from './oauth.js';
 
@@ -258,7 +261,7 @@ function startWorker() {
   return instance;
 }
 
-async function run({ args } = {}) {
+async function runInternal({ args } = {}) {
   args = validateArgs(args);
   if (!module) throw new Error('The CLI is still loading.');
   if (currentRun) throw new Error('A command is already running. Stop it or wait for its result.');
@@ -270,9 +273,25 @@ async function run({ args } = {}) {
   let effectiveOrigin = origin;
   let effectiveBackendOrigin = defaultBackendOrigin;
   const requestedBase = extractFlagValue(args, '--base-url');
-  if (requestedBase && isAllowedOAuthOrigin(requestedBase, location)) {
+  if (requestedBase) {
+    if (!isAllowedOAuthOrigin(requestedBase, location)) {
+      throw new Error(`Refused --base-url ${sanitizeOAuthText(requestedBase)}: this terminal is pinned to ${origin}.`);
+    }
     effectiveOrigin = canonicalOrigin(requestedBase);
     effectiveBackendOrigin = backendOriginForAPI(effectiveOrigin);
+  }
+  const requestedBackend = extractFlagValue(args, '--backend-url');
+  if (requestedBackend) {
+    if (!isAllowedBackendOrigin(requestedBackend, location)) {
+      throw new Error(`Refused --backend-url ${sanitizeOAuthText(requestedBackend)}: this terminal is pinned to ${defaultBackendOrigin}.`);
+    }
+    const canonicalBackend = canonicalOrigin(requestedBackend);
+    const apiIsLoopback = isLoopbackHost(new URL(effectiveOrigin).hostname);
+    const backendIsLoopback = isLoopbackHost(new URL(canonicalBackend).hostname);
+    if (apiIsLoopback !== backendIsLoopback) {
+      throw new Error(`Refused --backend-url ${canonicalBackend}: incompatible with API origin ${effectiveOrigin}.`);
+    }
+    effectiveBackendOrigin = canonicalBackend;
   }
   const matchingOAuth = oauthSession && oauthSession.origin === effectiveOrigin ? oauthSession : null;
 
@@ -295,13 +314,21 @@ async function run({ args } = {}) {
   return promise;
 }
 
+async function runExternal(input) {
+  const args = typeof input === 'string' ? parseCommand(input) : validateArgs(input?.args);
+  if (isAskCommand(args) && navigator.userActivation?.isActive !== true) {
+    throw new Error('laevitas ask requires a direct user action (click or keypress).');
+  }
+  return runInternal({ args });
+}
+
 async function submit(line) {
   try {
     if (line.trim() === 'clear') { output.replaceChildren(); input.value = ''; return; }
     const args = parseCommand(line);
     history.push(line); history = history.slice(-50); historyPosition = history.length;
     input.value = '';
-    const result = await run({ args }); display(args.join(' '), result.stdout, result.stderr);
+    const result = await runInternal({ args }); display(args.join(' '), result.stdout, result.stderr);
   } catch (error) { display('', '', error.message); }
   finally { if (!input.disabled) input.focus(); }
 }
@@ -324,7 +351,7 @@ window.addEventListener('pageshow', event => {
 
 // Browser agents receive command output only. Tokens, wallet providers and
 // session storage stay in module scope and are not part of this API.
-Object.defineProperty(window, 'laevitasTerminal', { value: Object.freeze({ run, capabilities: Object.freeze({ runtime: 'wasm', payments: false, storage: 'tab-memory-and-session-storage', apiOrigin: origin }) }), writable: false });
+Object.defineProperty(window, 'laevitasTerminal', { value: Object.freeze({ run: runExternal, capabilities: Object.freeze({ runtime: 'wasm', payments: false, storage: 'tab-memory-and-session-storage', apiOrigin: origin }) }), writable: false });
 
 async function completeOAuthCallback(captured) {
   try {

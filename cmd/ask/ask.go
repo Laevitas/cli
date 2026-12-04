@@ -198,6 +198,16 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if browser.Enabled {
+		if pinned := strings.TrimRight(strings.TrimSpace(os.Getenv("LAEVITAS_BACKEND_URL")), "/"); pinned != "" && !strings.EqualFold(backendURL, pinned) {
+			return nil, &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskAuthRequired,
+				StatusCode: http.StatusForbidden,
+				Message:    fmt.Sprintf("Refused backend URL %s; this browser terminal is pinned to %s.", backendURL, pinned),
+				Suggestion: "Omit --backend-url in the browser terminal.",
+			}
+		}
+	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{

@@ -12,8 +12,8 @@ export function isLoopbackHost(host) {
 }
 
 export function defaultOriginsForHost(hostname) {
-  const host = String(hostname || '').trim().toLowerCase();
-  const dev = host === 'terminal.devitas.ch' || host.startsWith('dev.');
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  const dev = host === 'terminal.devitas.ch' || host.startsWith('dev.') || isLoopbackHost(host);
   return {
     dev,
     apiOrigin: dev ? 'https://apiv2.devitas.ch' : 'https://apiv2.laevitas.ch',
@@ -64,12 +64,35 @@ export function isAllowedOAuthOrigin(raw, pageLocation = globalThis.location) {
   } catch {
     return false;
   }
-  if (canonical === 'https://apiv2.laevitas.ch' || canonical === 'https://apiv2.devitas.ch') {
-    return true;
+  const pageHost = String(pageLocation?.hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!pageHost) return false;
+  if (isLoopbackHost(pageHost)) {
+    if (canonical === 'https://apiv2.devitas.ch') return true;
+    return isLoopbackHost(new URL(canonical).hostname);
   }
-  const targetHost = new URL(canonical).hostname;
-  const pageHost = pageLocation?.hostname || '';
-  return isLoopbackHost(targetHost) && isLoopbackHost(pageHost);
+  if (pageHost === 'terminal.devitas.ch' || pageHost.startsWith('dev.')) {
+    return canonical === 'https://apiv2.devitas.ch';
+  }
+  return canonical === 'https://apiv2.laevitas.ch';
+}
+
+export function isAllowedBackendOrigin(raw, pageLocation = globalThis.location) {
+  let canonical;
+  try {
+    canonical = canonicalOrigin(raw);
+  } catch {
+    return false;
+  }
+  const pageHost = String(pageLocation?.hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!pageHost) return false;
+  if (isLoopbackHost(pageHost)) {
+    if (canonical === 'https://be.devitas.ch') return true;
+    return isLoopbackHost(new URL(canonical).hostname);
+  }
+  if (pageHost === 'terminal.devitas.ch' || pageHost.startsWith('dev.')) {
+    return canonical === 'https://be.devitas.ch';
+  }
+  return canonical === 'https://be.laevitas.ch';
 }
 
 export function redirectUriForOrigin(pageOrigin) {

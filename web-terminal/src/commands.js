@@ -38,8 +38,8 @@ export function extractFlagValue(args, flagName) {
 
 const VALUE_GLOBAL_FLAGS = new Set(['-o', '--output', '--exchange', '--base-url', '--width']);
 
-export function commandTimeoutMs(args) {
-  if (!Array.isArray(args)) return 120000;
+export function isAskCommand(args) {
+  if (!Array.isArray(args)) return false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') break;
@@ -47,9 +47,13 @@ export function commandTimeoutMs(args) {
       if (!a.includes('=') && VALUE_GLOBAL_FLAGS.has(a)) i++;
       continue;
     }
-    return a === 'ask' ? 300000 : 120000;
+    return a === 'ask';
   }
-  return 120000;
+  return false;
+}
+
+export function commandTimeoutMs(args) {
+  return isAskCommand(args) ? 300000 : 120000;
 }
 
 export function safeOutput(value) {
