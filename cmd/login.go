@@ -84,24 +84,7 @@ and are never written to config.json or printed to terminal output.`,
 			tok, err = oauth.LoginDevice(loginCtx, oauth.DeviceLoginOptions{
 				Origin: cfg.BaseURL,
 				OnPrompt: func(prompt oauth.DeviceCodePrompt) {
-					if jsonOut {
-						_ = json.NewEncoder(os.Stderr).Encode(map[string]any{
-							"event":                     "device_authorization",
-							"verification_uri":          prompt.VerificationURI,
-							"verification_uri_complete": prompt.VerificationURIComplete,
-							"user_code":                 prompt.UserCode,
-							"expires_in":                prompt.ExpiresIn,
-							"interval":                  prompt.Interval,
-						})
-						return
-					}
-					fmt.Fprintln(os.Stderr)
-					fmt.Fprintf(os.Stderr, "  Open %s and enter code: %s%s%s\n",
-						prompt.VerificationURI, output.Bold, prompt.UserCode, output.Reset)
-					if prompt.VerificationURIComplete != "" {
-						fmt.Fprintf(os.Stderr, "  Direct link: %s\n", prompt.VerificationURIComplete)
-					}
-					fmt.Fprintln(os.Stderr, "  Waiting for authorization...")
+					writeDevicePrompt(os.Stderr, prompt, jsonOut)
 				},
 			})
 		} else {
@@ -175,6 +158,24 @@ and are never written to config.json or printed to terminal output.`,
 func init() {
 	loginCmd.Flags().BoolVar(&loginDevice, "device", false, "Use headless device-code flow (recommended for SSH, CI, and non-TTY environments)")
 	loginCmd.Flags().BoolVar(&loginNoBrowser, "no-browser", false, "Print the authorization URL instead of launching a browser")
+}
+
+func writeDevicePrompt(w io.Writer, prompt oauth.DeviceCodePrompt, jsonOut bool) {
+	if jsonOut {
+		payload := map[string]any{
+			"event":            "device_authorization",
+			"verification_uri": prompt.VerificationURI,
+			"user_code":        prompt.UserCode,
+			"expires_in":       prompt.ExpiresIn,
+			"interval":         prompt.Interval,
+		}
+		if fallback := prompt.APIKeyFallbackURI(); fallback != "" && !strings.EqualFold(prompt.VerificationURI, fallback) {
+			payload["api_key_verification_uri"] = fallback
+		}
+		_ = json.NewEncoder(w).Encode(payload)
+		return
+	}
+	fmt.Fprint(w, prompt.FormatInstructions(output.Bold, output.Reset))
 }
 
 func oauthToCLIError(err error) error {
