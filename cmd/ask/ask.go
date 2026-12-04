@@ -388,9 +388,6 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 	if tok := strings.TrimSpace(os.Getenv("LAEVITAS_ACCESS_TOKEN")); tok != "" {
 		return &userAuth{accessToken: tok, fromEnv: true}, nil
 	}
-	if browser.Enabled {
-		return nil, askAuthRequiredError("Dashboard login session is unavailable in browser mode.")
-	}
 
 	// 2. Unified OAuth session (matching the active API v2 origin, auto-refreshed via /oauth/token).
 	var oauthErr error
@@ -408,6 +405,13 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 			}, nil
 		}
 		oauthErr = err
+	}
+
+	if browser.Enabled {
+		if oauthErr != nil {
+			return nil, askAuthRequiredError(fmt.Sprintf("OAuth session expired or invalid: %s", oauthErr))
+		}
+		return nil, askAuthRequiredError("No Laevitas account login found. Run `laevitas login` to sign in.")
 	}
 
 	// 3. Legacy ~/.config/laevitas/session.json fallback.

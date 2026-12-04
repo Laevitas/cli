@@ -134,14 +134,33 @@ func TokenPath(origin string) (string, error) {
 	return filepath.Join(dir, "oauth-"+prefix+".json"), nil
 }
 
-// LoadToken reads the stored OAuth token for origin from disk.
+// LoadToken reads the stored OAuth token for origin from disk (native) or from
+// the tab-local browser bridge (WASM, backed strictly by memory / sessionStorage).
 func LoadToken(origin string) (*Token, error) {
-	if browser.Enabled {
-		return nil, ErrNotLoggedIn
-	}
 	canonical, err := CanonicalOrigin(origin)
 	if err != nil {
 		return nil, err
+	}
+	if browser.Enabled {
+		bt, ok := browser.CurrentOAuth(canonical)
+		if !ok {
+			return nil, ErrNotLoggedIn
+		}
+		clientID := strings.TrimSpace(bt.ClientID)
+		if clientID == "" {
+			clientID = BrowserClientID
+		}
+		return &Token{
+			Origin:       canonical,
+			ClientID:     clientID,
+			AccessToken:  bt.AccessToken,
+			RefreshToken: bt.RefreshToken,
+			Scope:        bt.Scope,
+			ExpiresAt:    bt.ExpiresAt,
+			Email:        bt.Email,
+			UserID:       bt.UserID,
+			Plan:         bt.Plan,
+		}, nil
 	}
 	path, err := TokenPath(canonical)
 	if err != nil {
@@ -173,26 +192,39 @@ func LoadToken(origin string) (*Token, error) {
 	return &tok, nil
 }
 
-// HasToken reports whether a non-empty local OAuth token file exists for origin.
+// HasToken reports whether a non-empty OAuth token exists for origin.
 func HasToken(origin string) bool {
-	if browser.Enabled {
-		return false
-	}
 	tok, err := LoadToken(origin)
 	return err == nil && tok != nil
 }
 
-// SaveToken persists tok atomically with 0600 permissions via config.WritePrivateFile.
+// SaveToken persists tok atomically with 0600 permissions via config.WritePrivateFile
+// on native platforms, or stores it in tab-local memory/sessionStorage in browser WASM.
 func SaveToken(tok *Token) error {
-	if browser.Enabled {
-		return fmt.Errorf("OAuth login storage is unavailable in browser mode")
-	}
 	if tok == nil {
 		return errors.New("nil OAuth token")
 	}
 	canonical, err := CanonicalOrigin(tok.Origin)
 	if err != nil {
 		return err
+	}
+	if browser.Enabled {
+		clientID := strings.TrimSpace(tok.ClientID)
+		if clientID == "" {
+			clientID = BrowserClientID
+		}
+		browser.SaveOAuth(browser.OAuthToken{
+			Origin:       canonical,
+			ClientID:     clientID,
+			AccessToken:  tok.AccessToken,
+			RefreshToken: tok.RefreshToken,
+			Scope:        tok.Scope,
+			ExpiresAt:    tok.ExpiresAt,
+			Email:        tok.Email,
+			UserID:       tok.UserID,
+			Plan:         tok.Plan,
+		})
+		return nil
 	}
 	path, err := TokenPath(canonical)
 	if err != nil {
@@ -212,12 +244,17 @@ func SaveToken(tok *Token) error {
 	return config.WritePrivateFile(path, data)
 }
 
-// ClearToken removes the stored OAuth token file for origin if it exists.
+// ClearToken removes the stored OAuth token for origin if it exists.
 func ClearToken(origin string) error {
+	canonical, err := CanonicalOrigin(origin)
+	if err != nil {
+		return err
+	}
 	if browser.Enabled {
+		browser.ClearOAuth(canonical)
 		return nil
 	}
-	path, err := TokenPath(origin)
+	path, err := TokenPath(canonical)
 	if err != nil {
 		return err
 	}

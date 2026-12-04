@@ -54,12 +54,43 @@ and are never written to config.json or printed to terminal output.`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		if browser.Enabled {
-			return &cmdutil.CLIError{
-				CodeStr:    cmdutil.ErrCodeInvalidArgs,
-				StatusCode: http.StatusNotImplemented,
-				Message:    "OAuth login is unavailable in the browser runtime.",
-				Suggestion: "Use `laevitas agent login` in the browser terminal, or install the native CLI from https://cli.laevitas.ch.",
+			if loginDevice {
+				return &cmdutil.CLIError{
+					CodeStr:    cmdutil.ErrCodeInvalidArgs,
+					StatusCode: http.StatusNotImplemented,
+					Message:    "Device-code login is unavailable in the browser terminal.",
+					Suggestion: "Run `laevitas login` to sign in directly in your browser.",
+				}
 			}
+
+			cfg, err := cmdutil.LoadConfig()
+			if err != nil {
+				return err
+			}
+			canonical, err := oauth.CanonicalOrigin(cfg.BaseURL)
+			if err != nil {
+				return &cmdutil.CLIError{
+					CodeStr:    cmdutil.ErrCodeInvalidArgs,
+					Message:    err.Error(),
+					Suggestion: "Verify --base-url / LAEVITAS_API_BASE_URL.",
+				}
+			}
+
+			if err := browser.StartOAuthLogin(cmd.Context(), canonical); err != nil {
+				return oauthToCLIError(err)
+			}
+
+			printer := cmdutil.MustPrinter()
+			if printer.Format == output.FormatJSON {
+				return writeAuthJSON(cmd.OutOrStdout(), "laevitas login", map[string]any{
+					"redirecting": true,
+					"origin":      canonical,
+					"client_id":   oauth.BrowserClientID,
+					"scopes":      oauth.SplitScopes(oauth.BrowserScope),
+				})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Redirecting to Laevitas (%s) to sign in...\n", canonical)
+			return nil
 		}
 
 		if !loginDevice {

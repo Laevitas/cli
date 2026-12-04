@@ -85,6 +85,10 @@ func NewClient(cfg *config.Config) *Client {
 	}
 
 	if browser.Enabled {
+		if oauth.HasToken(cfg.BaseURL) {
+			c.useOAuth = true
+			return c
+		}
 		c.creditOnly = true
 		c.creditToken = cfg.BrowserCreditToken
 		return c

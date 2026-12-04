@@ -1579,3 +1579,119 @@ func TestLoginDeviceDashboardVerificationURIAndSingleStepInstructions(t *testing
 		}
 	})
 }
+
+func TestBrowserRedirectURIAndTerminalClientLifecycle(t *testing.T) {
+	if BrowserClientID != "laevitas-terminal" {
+		t.Fatalf("BrowserClientID = %q, want laevitas-terminal", BrowserClientID)
+	}
+	if BrowserScope != "read ask" {
+		t.Fatalf("BrowserScope = %q, want 'read ask'", BrowserScope)
+	}
+
+	valid := []string{
+		"https://terminal.laevitas.ch/oauth/callback",
+		"https://terminal.devitas.ch/oauth/callback",
+		"http://127.0.0.1:4173/oauth/callback",
+		"http://localhost:4173/oauth/callback",
+		"http://[::1]:4173/oauth/callback",
+	}
+	for _, r := range valid {
+		if err := ValidateBrowserRedirectURI(r); err != nil {
+			t.Fatalf("expected valid browser redirect URI %q, got %v", r, err)
+		}
+	}
+
+	invalid := []string{
+		"http://terminal.laevitas.ch/oauth/callback",
+		"https://terminal.laevitas.ch/callback",
+		"https://terminal.laevitas.ch/oauth/callback?code=1",
+		"https://terminal.laevitas.ch/oauth/callback#frag",
+		"https://user@terminal.laevitas.ch/oauth/callback",
+		"javascript:alert(1)",
+		"",
+	}
+	for _, r := range invalid {
+		if err := ValidateBrowserRedirectURI(r); err == nil {
+			t.Fatalf("expected invalid browser redirect URI %q to fail", r)
+		}
+	}
+
+	// Verify laevitas-terminal access-only token (scopes "read ask", no refresh_token)
+	// works cleanly through RefreshAccessToken (non-expired), WhoAmI, and RevokeAndClear.
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	const secretToken = "lvt_terminal_secret_access_tok"
+	var revokedClientID, revokedToken, revokedHint string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/userinfo":
+			if r.Header.Get("Authorization") != "Bearer "+secretToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"sub":"usr-term","email":"term@laevitas.ch","plan":"pro","scopes":["read","ask"],"history_months":null,"has_api_access":true}`))
+		case "/oauth/revoke":
+			if err := r.ParseForm(); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			revokedClientID = r.FormValue("client_id")
+			revokedToken = r.FormValue("token")
+			revokedHint = r.FormValue("token_type_hint")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	if err := SaveToken(&Token{
+		Origin:      srv.URL,
+		ClientID:    BrowserClientID,
+		AccessToken: secretToken,
+		Scope:       BrowserScope,
+		ExpiresAt:   time.Now().UTC().Add(30 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := RefreshAccessToken(context.Background(), srv.URL, nil, false)
+	if err != nil || got.AccessToken != secretToken || got.ClientID != BrowserClientID {
+		t.Fatalf("RefreshAccessToken = (%+v, %v), want valid terminal token", got, err)
+	}
+
+	info, err := WhoAmI(context.Background(), srv.URL, got.AccessToken, nil)
+	if err != nil || info.Email != "term@laevitas.ch" || info.EffectivePlan() != "pro" {
+		t.Fatalf("WhoAmI = (%+v, %v), want term@laevitas.ch / pro", info, err)
+	}
+
+	revRes, err := RevokeAndClear(context.Background(), srv.URL, nil)
+	if err != nil || !revRes.RemoteRevoked || !revRes.HadLocalToken {
+		t.Fatalf("RevokeAndClear = (%+v, %v), want RemoteRevoked=true", revRes, err)
+	}
+	if revokedClientID != BrowserClientID || revokedToken != secretToken || revokedHint != "access_token" {
+		t.Fatalf("revoke form = (client_id=%q, token=%q, hint=%q)", revokedClientID, revokedToken, revokedHint)
+	}
+	if HasToken(srv.URL) {
+		t.Fatal("expected token cleared after RevokeAndClear")
+	}
+
+	// Expired access-only token without refresh_token must return AUTH_EXPIRED without leaking token.
+	if err := SaveToken(&Token{
+		Origin:      srv.URL,
+		ClientID:    BrowserClientID,
+		AccessToken: secretToken,
+		Scope:       BrowserScope,
+		ExpiresAt:   time.Now().UTC().Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RefreshAccessToken(context.Background(), srv.URL, nil, false)
+	var authErr *AuthError
+	if !errors.As(err, &authErr) || authErr.Code() != ErrCodeAuthExpired {
+		t.Fatalf("expected AUTH_EXPIRED for expired access-only token, got %v", err)
+	}
+	if strings.Contains(authErr.Error(), secretToken) {
+		t.Fatalf("error message leaked access token: %s", authErr.Error())
+	}
+}

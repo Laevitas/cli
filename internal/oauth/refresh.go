@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/laevitas/cli/internal/browser"
 )
 
 var (
@@ -67,15 +69,17 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 	mu.Lock()
 	defer mu.Unlock()
 
-	tokenPath, err := TokenPath(canonical)
-	if err != nil {
-		return nil, err
+	if !browser.Enabled {
+		tokenPath, err := TokenPath(canonical)
+		if err != nil {
+			return nil, err
+		}
+		unlockFile, err := acquireRefreshFileLock(ctx, tokenPath+".lock")
+		if err != nil {
+			return nil, err
+		}
+		defer unlockFile()
 	}
-	unlockFile, err := acquireRefreshFileLock(ctx, tokenPath+".lock")
-	if err != nil {
-		return nil, err
-	}
-	defer unlockFile()
 
 	// Reload after acquiring both locks in case another goroutine or process
 	// already rotated the single-use refresh token while we waited.
@@ -115,7 +119,11 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 
 	clientID := tok.ClientID
 	if clientID == "" {
-		clientID = DefaultClientID
+		if browser.Enabled {
+			clientID = BrowserClientID
+		} else {
+			clientID = DefaultClientID
+		}
 	}
 
 	form := url.Values{
@@ -239,15 +247,17 @@ func UpdateTokenMetadata(ctx context.Context, origin, email, userID, plan string
 	mu.Lock()
 	defer mu.Unlock()
 
-	tokenPath, err := TokenPath(canonical)
-	if err != nil {
-		return err
+	if !browser.Enabled {
+		tokenPath, err := TokenPath(canonical)
+		if err != nil {
+			return err
+		}
+		unlockFile, err := acquireRefreshFileLock(ctx, tokenPath+".lock")
+		if err != nil {
+			return err
+		}
+		defer unlockFile()
 	}
-	unlockFile, err := acquireRefreshFileLock(ctx, tokenPath+".lock")
-	if err != nil {
-		return err
-	}
-	defer unlockFile()
 
 	disk, err := LoadToken(canonical)
 	if err != nil {
@@ -316,7 +326,11 @@ func RevokeAndClear(ctx context.Context, origin string, httpClient *http.Client)
 		} else {
 			clientID := tok.ClientID
 			if clientID == "" {
-				clientID = DefaultClientID
+				if browser.Enabled {
+					clientID = BrowserClientID
+				} else {
+					clientID = DefaultClientID
+				}
 			}
 			var failures []string
 			revokeOne := func(tokenVal, hint string) {

@@ -1,10 +1,46 @@
 import { agentRequest, connectWallet, discoverWallets } from './wallet.js';
-import { parseCommand, safeOutput, validateArgs } from './commands.js';
+import { extractFlagValue, parseCommand, safeOutput, validateArgs } from './commands.js';
+import {
+  backendOriginForAPI,
+  canonicalOrigin,
+  clearOAuthSession,
+  consumePendingTransaction,
+  defaultOriginsForHost,
+  exchangeAuthorizationCode,
+  isAllowedOAuthOrigin,
+  loadOAuthSession,
+  prepareOAuthLogin,
+  redirectUriForOrigin,
+  revokeOAuthSession,
+  saveOAuthSession,
+} from './oauth.js';
 
 const $ = id => document.getElementById(id);
-const dev = location.hostname === 'terminal.devitas.ch' || location.hostname.startsWith('dev.');
-const origin = dev ? 'https://apiv2.devitas.ch' : 'https://apiv2.laevitas.ch';
-let session = null, agentState = {}, module, worker, currentRun, expiryTimer, connectionCleanup, pendingLogin, connecting = false, generation = 0;
+const defaultOrigins = defaultOriginsForHost(location.hostname);
+const dev = defaultOrigins.dev;
+const origin = defaultOrigins.apiOrigin;
+const defaultBackendOrigin = defaultOrigins.backendOrigin;
+
+// Capture /oauth/callback query params synchronously and scrub the URL immediately
+// so ?code=&state= never lingers in browser history or referrers.
+function captureOAuthCallback() {
+  if (location.pathname !== '/oauth/callback' && location.pathname !== '/oauth/callback/') return null;
+  const params = new URLSearchParams(location.search);
+  const captured = {
+    code: params.get('code') || '',
+    state: params.get('state') || '',
+    error: params.get('error') || '',
+    errorDescription: params.get('error_description') || '',
+    expectedRedirectUri: redirectUriForOrigin(location.origin),
+  };
+  window.history.replaceState(null, '', '/');
+  captured.pending = consumePendingTransaction(sessionStorage);
+  return captured;
+}
+const pendingOAuthCallback = captureOAuthCallback();
+
+let session = null, oauthSession = loadOAuthSession(sessionStorage), agentState = {}, module, worker, currentRun;
+let expiryTimer, oauthExpiryTimer, connectionCleanup, pendingLogin, connecting = false, generation = 0, pendingRedirectUrl = '';
 let cliBuild, workerURL, history = [], historyPosition = 0;
 const output = $('output'), input = $('command');
 $('api-origin').textContent = new URL(origin).host;
@@ -21,6 +57,48 @@ function display(command, stdout = '', stderr = '') {
   while (output.children.length > 35) output.firstChild.remove();
   output.scrollTop = output.scrollHeight;
 }
+
+function updateAccountUI() {
+  const btn = $('account-login');
+  const status = $('account-status');
+  if (oauthSession) {
+    if (btn) btn.textContent = 'Sign out';
+    const label = oauthSession.email
+      ? (oauthSession.plan ? `${oauthSession.email} (${oauthSession.plan})` : oauthSession.email)
+      : new URL(oauthSession.origin).host;
+    if (status) status.textContent = `Account · ${label}`;
+  } else {
+    if (btn) btn.textContent = 'Sign in';
+    if (status) status.textContent = '';
+  }
+}
+
+function clearOAuthState(message = '', terminateWorker = true) {
+  clearTimeout(oauthExpiryTimer); oauthExpiryTimer = null;
+  oauthSession = null;
+  clearOAuthSession(sessionStorage);
+  if (terminateWorker) { worker?.terminate(); worker = null; }
+  updateAccountUI();
+  if (message) display('', message);
+}
+
+function setOAuthSession(next) {
+  clearTimeout(oauthExpiryTimer); oauthExpiryTimer = null;
+  if (!next || !next.access_token) { clearOAuthState(); return; }
+  oauthSession = next;
+  saveOAuthSession(sessionStorage, next);
+  if (next.expires_at) {
+    const remaining = Date.parse(next.expires_at) - Date.now();
+    if (Number.isFinite(remaining) && remaining > 0) {
+      oauthExpiryTimer = setTimeout(
+        () => clearOAuthState('Your Laevitas OAuth session expired. Run `login` to sign in again.'),
+        Math.min(remaining, 2147483647),
+      );
+    }
+  }
+  updateAccountUI();
+}
+if (oauthSession) setOAuthSession(oauthSession); else updateAccountUI();
 
 function readyState() {
   const busy = !!currentRun;
@@ -103,8 +181,28 @@ $('connect').addEventListener('click', async () => {
   } else { try { await ensureWallet(); } catch (error) { display('', '', error.message); } }
 });
 
+$('account-login')?.addEventListener('click', async () => {
+  if (oauthSession) {
+    const current = oauthSession;
+    clearOAuthState('Signed out. OAuth session cleared from this tab.');
+    const rev = await revokeOAuthSession({ session: current });
+    if (!rev.remoteRevoked && rev.warning) display('', '', rev.warning);
+  } else {
+    try {
+      const { authorizeUrl } = await prepareOAuthLogin({
+        oauthOrigin: origin,
+        pageLocation: location,
+        storage: sessionStorage,
+      });
+      window.location.assign(authorizeUrl);
+    } catch (error) {
+      display('', '', error?.message || 'Could not start OAuth sign-in.');
+    }
+  }
+});
+
 function stopRun(message = 'Command stopped.') {
-  const pending = currentRun; currentRun = null;
+  const pending = currentRun; currentRun = null; pendingRedirectUrl = '';
   if (pending) { clearTimeout(pending.timer); worker?.terminate(); worker = null; pending.reject(new Error(message)); }
   if (pendingLogin) cancelWallet();
   readyState();
@@ -121,13 +219,37 @@ function startWorker() {
       catch { if (worker === instance && currentRun) instance.postMessage({ type: 'login-result', id: data.id, error: true }); }
       return;
     }
+    if (data.type === 'oauth-login') {
+      try {
+        const requestedOrigin = data.origin || origin;
+        const { authorizeUrl } = await prepareOAuthLogin({
+          oauthOrigin: requestedOrigin,
+          pageLocation: location,
+          storage: sessionStorage,
+        });
+        if (worker === instance && currentRun) {
+          pendingRedirectUrl = authorizeUrl;
+          instance.postMessage({ type: 'oauth-login-result', id: data.id, ok: true });
+        }
+      } catch (error) {
+        if (worker === instance && currentRun) {
+          instance.postMessage({ type: 'oauth-login-result', id: data.id, error: error?.message || 'OAuth sign-in failed.' });
+        }
+      }
+      return;
+    }
     if (data.type !== 'result') return;
     const pending = currentRun; currentRun = null; clearTimeout(pending.timer);
     agentState = data.state || {};
     if (data.signedOut) clearConnection('Disconnected. Credentials and history cleared from this tab.');
+    if (data.oauthCleared) clearOAuthState();
+    else if (data.oauthChanged && data.oauthSession) setOAuthSession(data.oauthSession);
     const result = { stdout: safeOutput(data.stdout), stderr: safeOutput(data.stderr), exitCode: data.exitCode };
     try { result.json = JSON.parse(result.stdout); } catch {}
+    const redirectTarget = pendingRedirectUrl;
+    pendingRedirectUrl = '';
     pending.resolve(result); readyState(); void refreshBalance();
+    if (redirectTarget) window.location.assign(redirectTarget);
   };
   instance.onerror = () => stopRun('Browser CLI stopped unexpectedly. Retry the command.');
   return instance;
@@ -138,12 +260,34 @@ async function run({ args } = {}) {
   if (!module) throw new Error('The CLI is still loading.');
   if (currentRun) throw new Error('A command is already running. Stop it or wait for its result.');
   if (session && Date.parse(session.expiresAt) <= Date.now()) clearConnection();
+  if (oauthSession && oauthSession.expires_at && Date.parse(oauthSession.expires_at) <= Date.now()) {
+    clearOAuthState('Your Laevitas OAuth session expired. Run `login` to sign in again.');
+  }
+
+  let effectiveOrigin = origin;
+  let effectiveBackendOrigin = defaultBackendOrigin;
+  const requestedBase = extractFlagValue(args, '--base-url');
+  if (requestedBase && isAllowedOAuthOrigin(requestedBase, location)) {
+    effectiveOrigin = canonicalOrigin(requestedBase);
+    effectiveBackendOrigin = backendOriginForAPI(effectiveOrigin);
+  }
+  const matchingOAuth = oauthSession && oauthSession.origin === effectiveOrigin ? oauthSession : null;
+
   const instance = worker || startWorker();
   const promise = new Promise((resolve, reject) => {
     currentRun = { resolve, reject, timer: setTimeout(() => stopRun('Command timed out. Narrow the query or reconnect your wallet.'), 120000) };
   });
   readyState();
-  instance.postMessage({ type: 'run', args, origin, session, state: agentState, module });
+  instance.postMessage({
+    type: 'run',
+    args,
+    origin: effectiveOrigin,
+    backendOrigin: effectiveBackendOrigin,
+    session,
+    oauthSession: matchingOAuth,
+    state: agentState,
+    module,
+  });
   return promise;
 }
 
@@ -167,11 +311,40 @@ input.addEventListener('keydown', event => {
 });
 document.addEventListener('keydown', event => { if (event.ctrlKey && event.key.toLowerCase() === 'c' && currentRun) { event.preventDefault(); stopRun(); } });
 window.addEventListener('pagehide', () => { worker?.terminate(); clearConnection(); });
-window.addEventListener('pageshow', event => { if (event.persisted) clearConnection('Connect your wallet again after restoring this page.'); });
+window.addEventListener('pageshow', event => {
+  if (event.persisted) clearConnection('Connect your wallet again after restoring this page.');
+  oauthSession = loadOAuthSession(sessionStorage);
+  updateAccountUI();
+});
 
 // Browser agents receive command output only. Tokens, wallet providers and
 // session storage stay in module scope and are not part of this API.
-Object.defineProperty(window, 'laevitasTerminal', { value: Object.freeze({ run, capabilities: Object.freeze({ runtime: 'wasm', payments: false, storage: 'tab-memory', apiOrigin: origin }) }), writable: false });
+Object.defineProperty(window, 'laevitasTerminal', { value: Object.freeze({ run, capabilities: Object.freeze({ runtime: 'wasm', payments: false, storage: 'tab-memory-and-session-storage', apiOrigin: origin }) }), writable: false });
+
+async function completeOAuthCallback(captured) {
+  try {
+    const { session: nextSession } = await exchangeAuthorizationCode({
+      code: captured.code,
+      state: captured.state,
+      error: captured.error,
+      errorDescription: captured.errorDescription,
+      pending: captured.pending,
+      expectedRedirectUri: captured.expectedRedirectUri,
+      pageLocation: location,
+    });
+    setOAuthSession(nextSession);
+    if (nextSession.email && nextSession.plan) {
+      display('', `✓ Signed in as ${nextSession.email} (${nextSession.plan})`);
+    } else if (nextSession.email) {
+      display('', `✓ Signed in as ${nextSession.email}`);
+    } else {
+      display('', `✓ Signed in to Laevitas (${nextSession.origin})`);
+    }
+  } catch (error) {
+    clearOAuthState();
+    display('', '', error?.message || 'OAuth sign-in failed.');
+  }
+}
 
 async function load() {
   try {
@@ -187,7 +360,10 @@ async function load() {
     cliBuild = metadata; module = await WebAssembly.compile(bytes);
     workerURL = URL.createObjectURL(new Blob([runtime], { type: 'text/javascript' }));
     $('version').textContent = `v${metadata.version}`;
-    display('', 'Welcome to Laevitas Terminal.\n\nTry: agent sample\n     agent catalog\n     agent login\n     agent balance\n\nConnect your wallet to use existing credits. Starter claims follow the live eligibility rules.\nUse --help to explore commands. No payment is signed automatically.');
+    display('', 'Welcome to Laevitas Terminal.\n\nTry: login\n     whoami\n     agent sample\n     agent catalog\n     ask "What is BTC perp funding right now?"\n\nSign in with your Laevitas account (`login`) or connect your wallet (`agent login`).\nOAuth credentials stay strictly in tab memory and sessionStorage.');
+    if (pendingOAuthCallback) {
+      await completeOAuthCallback(pendingOAuthCallback);
+    }
     readyState(); input.focus();
   } catch { $('runtime-status').textContent = 'Unable to load the CLI. Reload to retry.'; $('runtime-status').classList.add('error-status'); display('', '', 'The browser CLI could not load. Check your connection and reload.'); }
 }

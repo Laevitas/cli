@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { createHash } from 'node:crypto';
 
 const origin='https://apiv2.laevitas.ch';
 const address='0x1111111111111111111111111111111111111111';
@@ -153,4 +154,261 @@ test('cancelled claims never reach the API; session expiry clears tab credential
   await expect(page.locator('#wallet-status')).toContainText('No wallet connected',{timeout:5000});
   const data=await page.evaluate(()=>window.laevitasTerminal.run({args:['perps','carry','BTC-PERPETUAL']}));
   expect(data.exitCode).toBe(1);expect(data.stderr).toContain('Connect your browser wallet');
+});
+
+test('OAuth PKCE login -> /oauth/callback -> whoami -> REST Bearer -> ask -> logout full flow',async({page,context})=>{
+  const oauthAccessToken='lvt_oauth_secret_access_token_xyz987';
+  const backendOrigin='https://be.laevitas.ch';
+  await context.addCookies([{name:'unrelated-dashboard-cookie',value:'private-fixture',domain:'apiv2.laevitas.ch',path:'/'}]);
+
+  let capturedAuthorize=null;
+  let tokenForm=null;
+  let revokeForm=null;
+  let callbackHeaders=null;
+  let callbackStatus=0;
+  let devBackendHits=0;
+  const apiCalls=[];
+
+  page.on('response',resp=>{
+    const u=new URL(resp.url());
+    if(u.pathname==='/oauth/callback') {
+      callbackStatus=resp.status();
+      callbackHeaders=resp.headers();
+    }
+  });
+
+  const corsHeaders={
+    'access-control-allow-origin':'*',
+    'access-control-allow-methods':'GET, POST, OPTIONS',
+    'access-control-allow-headers':'authorization, content-type, x-credit-token',
+  };
+
+  await page.route(origin+'/**',async route=>{
+    const req=route.request(), u=new URL(req.url()), pathname=u.pathname;
+    if(req.method()==='OPTIONS') {
+      await route.fulfill({status:204,headers:corsHeaders});
+      return;
+    }
+    apiCalls.push({path:pathname,method:req.method(),headers:req.headers()});
+    if(pathname==='/.well-known/oauth-authorization-server') {
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({
+          issuer:origin,
+          authorization_endpoint:origin+'/oauth/authorize',
+          token_endpoint:origin+'/oauth/token',
+          revocation_endpoint:origin+'/oauth/revoke',
+          userinfo_endpoint:origin+'/oauth/userinfo',
+        }),
+      });
+      return;
+    }
+    if(pathname==='/oauth/authorize') {
+      capturedAuthorize=Object.fromEntries(u.searchParams.entries());
+      const redirectBack=`${capturedAuthorize.redirect_uri}?code=test-auth-code-001&state=${encodeURIComponent(capturedAuthorize.state)}`;
+      await route.fulfill({status:302,headers:{location:redirectBack}});
+      return;
+    }
+    if(pathname==='/oauth/token') {
+      tokenForm=Object.fromEntries(new URLSearchParams(req.postData()||'').entries());
+      expect(req.headers().cookie).toBeUndefined();
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({access_token:oauthAccessToken,token_type:'Bearer',expires_in:3600,scope:'read ask'}),
+      });
+      return;
+    }
+    if(pathname==='/oauth/userinfo') {
+      expect(req.headers().authorization).toBe('Bearer '+oauthAccessToken);
+      expect(req.headers().cookie).toBeUndefined();
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({sub:'usr-42',email:'trader@laevitas.ch',plan:'pro',scopes:['read','ask'],history_months:12,has_api_access:true}),
+      });
+      return;
+    }
+    if(pathname==='/oauth/revoke') {
+      revokeForm=Object.fromEntries(new URLSearchParams(req.postData()||'').entries());
+      expect(req.headers().cookie).toBeUndefined();
+      await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:'{}'});
+      return;
+    }
+    if(pathname.endsWith('/perpetuals/carry')) {
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({data:[{instrument_name:'BTC-PERPETUAL',funding_rate_close:0.0001}]}),
+      });
+      return;
+    }
+    if(pathname.endsWith('/options/catalog')) {
+      await route.fulfill({
+        status:402,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({error:'payment_required',x402Version:2}),
+      });
+      return;
+    }
+    await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:'{}'});
+  });
+
+  await page.route(backendOrigin+'/**',async route=>{
+    const req=route.request(), pathname=new URL(req.url()).pathname;
+    if(req.method()==='OPTIONS') {
+      await route.fulfill({status:204,headers:corsHeaders});
+      return;
+    }
+    expect(req.headers().authorization).toBe('Bearer '+oauthAccessToken);
+    expect(req.headers().cookie).toBeUndefined();
+    if(pathname==='/assistant/agents') {
+      await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:JSON.stringify([{id:'agent-1',is_default:true}])});
+      return;
+    }
+    if(pathname==='/assistant/sessions') {
+      await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:JSON.stringify({id:'sess-1'})});
+      return;
+    }
+    if(pathname==='/assistant/sessions/sess-1/messages') {
+      await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:JSON.stringify({run_id:'run-1',answer:'BTC funding is +0.01%.',status:'done'})});
+      return;
+    }
+    await route.fulfill({status:404,contentType:'application/json',headers:corsHeaders,body:'{}'});
+  });
+  await page.route('https://be.devitas.ch/**',async route=>{devBackendHits++;await route.abort();});
+
+  await page.goto('/');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  await page.fill('#command','login');
+  await Promise.all([
+    page.waitForResponse(r=>r.url()===origin+'/oauth/userinfo'&&r.request().method()==='GET'),
+    page.press('#command','Enter'),
+  ]);
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  // 1. Verify /oauth/authorize PKCE S256 + state parameters
+  expect(capturedAuthorize).toBeTruthy();
+  expect(capturedAuthorize.response_type).toBe('code');
+  expect(capturedAuthorize.client_id).toBe('laevitas-terminal');
+  expect(capturedAuthorize.redirect_uri).toBe('http://127.0.0.1:4173/oauth/callback');
+  expect(capturedAuthorize.scope).toBe('read ask');
+  expect(capturedAuthorize.code_challenge_method).toBe('S256');
+  expect(capturedAuthorize.code_challenge.length).toBeGreaterThan(30);
+  expect(capturedAuthorize.state.length).toBeGreaterThan(30);
+
+  // 2. Verify /oauth/callback headers + strict CSP + no-store + immediate URL scrub
+  expect(callbackStatus).toBe(200);
+  expect(callbackHeaders['cache-control']).toBe('no-store');
+  expect(callbackHeaders['x-frame-options']).toBe('DENY');
+  expect(callbackHeaders['referrer-policy']).toBe('no-referrer');
+  expect(callbackHeaders['x-content-type-options']).toBe('nosniff');
+  expect(callbackHeaders['content-security-policy']).toContain("frame-ancestors 'none'");
+  const afterUrl=new URL(page.url());
+  expect(afterUrl.pathname).toBe('/');
+  expect(afterUrl.search).toBe('');
+
+  // 3. Verify /oauth/token PKCE verifier matches S256 challenge
+  expect(tokenForm).toBeTruthy();
+  expect(tokenForm.grant_type).toBe('authorization_code');
+  expect(tokenForm.client_id).toBe('laevitas-terminal');
+  expect(tokenForm.code).toBe('test-auth-code-001');
+  expect(tokenForm.redirect_uri).toBe('http://127.0.0.1:4173/oauth/callback');
+  const expectedChallenge=createHash('sha256').update(tokenForm.code_verifier).digest('base64url');
+  expect(expectedChallenge).toBe(capturedAuthorize.code_challenge);
+
+  // 4. Verify terminal confirmation, token non-disclosure, and sessionStorage-only storage (NEVER localStorage!)
+  await expect(page.locator('#output')).toContainText('✓ Signed in as trader@laevitas.ch (pro)');
+  expect(await page.locator('#output').textContent()).not.toContain(oauthAccessToken);
+  const storageState=await page.evaluate(()=>({
+    localLen:localStorage.length,
+    hasPending:sessionStorage.getItem('laevitas.oauth.pending')!==null,
+    hasSession:sessionStorage.getItem('laevitas.oauth.session')!==null,
+  }));
+  expect(storageState).toEqual({localLen:0,hasPending:false,hasSession:true});
+
+  // 5. Verify `whoami` in WASM
+  const whoami=await page.evaluate(()=>window.laevitasTerminal.run({args:['whoami']}));
+  expect(whoami.exitCode).toBe(0);
+  expect(whoami.json.data.auth_method).toBe('oauth');
+  expect(whoami.json.data.email).toBe('trader@laevitas.ch');
+  expect(whoami.json.data.plan).toBe('pro');
+  expect(whoami.json.data.history_months).toBe(12);
+  expect(whoami.json.data.has_api_access).toBe(true);
+  expect(whoami.json.data.scopes).toEqual(['read','ask']);
+  expect(whoami.stdout).not.toContain(oauthAccessToken);
+  expect(whoami.stderr).not.toContain(oauthAccessToken);
+
+  // 6. Verify REST data command uses OAuth Bearer token (no x-credit-token, no cookie)
+  const carry=await page.evaluate(()=>window.laevitasTerminal.run({args:['perps','carry','BTC-PERPETUAL','-p','1h','-n','1','-o','json']}));
+  expect(carry.exitCode).toBe(0);
+  expect(carry.json.success).toBe(true);
+  const carryReq=apiCalls.find(c=>c.path.endsWith('/perpetuals/carry'));
+  expect(carryReq.headers.authorization).toBe('Bearer '+oauthAccessToken);
+  expect(carryReq.headers['x-credit-token']).toBeUndefined();
+  expect(carryReq.headers.cookie).toBeUndefined();
+
+  // 7. Verify 402 in OAuth mode has ZERO x402 fallback
+  const unpaid=await page.evaluate(()=>window.laevitasTerminal.run({args:['options','catalog','-o','json']}));
+  expect(unpaid.exitCode).toBe(1);
+  expect(unpaid.stdout+unpaid.stderr).not.toContain(oauthAccessToken);
+
+  // 8. Verify `ask` works with OAuth Bearer token and blocks cross-env backend
+  const askRes=await page.evaluate(()=>window.laevitasTerminal.run({args:['ask','What is BTC funding?','-o','json']}));
+  expect(askRes.exitCode).toBe(0);
+  expect(askRes.json.data.answer).toBe('BTC funding is +0.01%.');
+  const crossEnv=await page.evaluate(()=>window.laevitasTerminal.run({args:['ask','--backend-url','https://be.devitas.ch','Cross env test','-o','json']}));
+  expect(crossEnv.exitCode).toBe(1);
+  expect(devBackendHits).toBe(0);
+
+  // 9. Verify `logout` revokes token and clears sessionStorage + worker memory
+  const logoutRes=await page.evaluate(()=>window.laevitasTerminal.run({args:['logout']}));
+  expect(logoutRes.exitCode).toBe(0);
+  expect(logoutRes.json.data.logged_out).toBe(true);
+  expect(logoutRes.json.data.remote_revoked).toBe(true);
+  expect(revokeForm).toBeTruthy();
+  expect(revokeForm.token).toBe(oauthAccessToken);
+  expect(revokeForm.client_id).toBe('laevitas-terminal');
+  expect(await page.evaluate(()=>({local:localStorage.length,session:sessionStorage.length}))).toEqual({local:0,session:0});
+
+  const afterLogout=await page.evaluate(()=>window.laevitasTerminal.run({args:['whoami']}));
+  expect(afterLogout.exitCode).toBe(1);
+});
+
+test('OAuth callback rejects mismatched state, scrubs URL, and never contacts /oauth/token',async({page})=>{
+  let tokenHits=0;
+  await page.route(origin+'/**',async route=>{
+    const pathname=new URL(route.request().url()).pathname;
+    if(pathname==='/oauth/token') tokenHits++;
+    await route.fulfill({status:200,contentType:'application/json',headers:{'access-control-allow-origin':'*'},body:'{}'});
+  });
+
+  await page.goto('/');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  await page.evaluate(()=>{
+    sessionStorage.setItem('laevitas.oauth.pending',JSON.stringify({
+      codeVerifier:'v'.repeat(43),
+      state:'expected-state-value-1234567890',
+      oauthOrigin:'https://apiv2.laevitas.ch',
+      redirectUri:'http://127.0.0.1:4173/oauth/callback',
+      createdAt:Date.now(),
+    }));
+  });
+
+  await page.goto('/oauth/callback?code=evil-code&state=mismatched-state');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  const scrubbed=new URL(page.url());
+  expect(scrubbed.pathname).toBe('/');
+  expect(scrubbed.search).toBe('');
+  expect(tokenHits).toBe(0);
+  await expect(page.locator('#output')).toContainText('OAuth state mismatch');
+  expect(await page.evaluate(()=>({local:localStorage.length,session:sessionStorage.length}))).toEqual({local:0,session:0});
 });

@@ -343,7 +343,7 @@ func MustClient() (*api.Client, *config.Config) {
 	// Check InternalToken first so in-cluster mode never inspects disk OAuth files.
 	if cfg.InternalToken == "" && cfg.APIKey == "" && cfg.WalletKey == "" && cfg.BrowserCreditToken == "" && !oauth.HasToken(cfg.BaseURL) {
 		if browser.Enabled {
-			output.Errorf("Connect your browser wallet with agent login before requesting live data. Catalog and sample remain free.")
+			output.Errorf("Connect your browser wallet with agent login or sign in with login before requesting live data. Catalog and sample remain free.")
 			os.Exit(1)
 		}
 		if !promptOnboarding(cfg) {
