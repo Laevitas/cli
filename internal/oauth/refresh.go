@@ -218,6 +218,67 @@ func RefreshAccessToken(ctx context.Context, origin string, httpClient *http.Cli
 	return &updated, nil
 }
 
+// UpdateTokenMetadata updates ONLY non-empty account metadata (email, userID,
+// plan) on the stored per-origin token file while holding both the in-process
+// per-origin mutex and the cross-process OS file lock. It reloads disk state
+// first so it never overwrites concurrently rotated access/refresh tokens or
+// resurrects a session that was logged out.
+func UpdateTokenMetadata(ctx context.Context, origin, email, userID, plan string) error {
+	canonical, err := CanonicalOrigin(origin)
+	if err != nil {
+		return err
+	}
+	email = strings.TrimSpace(email)
+	userID = strings.TrimSpace(userID)
+	plan = strings.TrimSpace(plan)
+	if email == "" && userID == "" && plan == "" {
+		return nil
+	}
+
+	mu := originRefreshMutex(canonical)
+	mu.Lock()
+	defer mu.Unlock()
+
+	tokenPath, err := TokenPath(canonical)
+	if err != nil {
+		return err
+	}
+	unlockFile, err := acquireRefreshFileLock(ctx, tokenPath+".lock")
+	if err != nil {
+		return err
+	}
+	defer unlockFile()
+
+	disk, err := LoadToken(canonical)
+	if err != nil {
+		if errors.Is(err, ErrNotLoggedIn) {
+			return nil
+		}
+		return err
+	}
+	if disk == nil {
+		return nil
+	}
+
+	changed := false
+	if email != "" && disk.Email != email {
+		disk.Email = email
+		changed = true
+	}
+	if userID != "" && disk.UserID != userID {
+		disk.UserID = userID
+		changed = true
+	}
+	if plan != "" && disk.Plan != plan {
+		disk.Plan = plan
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return SaveToken(disk)
+}
+
 // RevokeAndClear revokes both refresh_token and access_token at POST /oauth/revoke
 // and always deletes the local 0600 token file for origin. Returns RevokeResult so
 // callers can warn when remote revocation failed while local cleanup succeeded.

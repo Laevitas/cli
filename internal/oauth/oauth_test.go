@@ -409,33 +409,62 @@ func TestLoginBrowserPKCEAndStateValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects mismatched state on callback", func(t *testing.T) {
+	t.Run("ignores wrong or missing state with 400 and keeps waiting for valid callback", func(t *testing.T) {
 		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusNotFound)
+
+		var gotCode string
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/oauth/token":
+				_ = r.ParseForm()
+				gotCode = r.FormValue("code")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"good-browser-access","refresh_token":"good-browser-refresh","expires_in":3600}`))
+			case "/oauth/userinfo":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"email":"ok@laevitas.ch"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
 		}))
 		defer srv.Close()
 
-		_, err := LoginBrowser(context.Background(), BrowserLoginOptions{
+		var wrongStatus, missingStatus int
+		tok, err := LoginBrowser(context.Background(), BrowserLoginOptions{
 			Origin:  srv.URL,
-			Timeout: 5 * time.Second,
+			Timeout: 10 * time.Second,
 			OpenBrowser: func(authURL string) error {
 				u, _ := url.Parse(authURL)
-				cb := u.Query().Get("redirect_uri") + "?code=stolen-code&state=wrong-state"
+				redirectURI := u.Query().Get("redirect_uri")
+				validState := u.Query().Get("state")
 				go func() {
-					resp, reqErr := http.Get(cb)
-					if reqErr == nil {
+					// 1. Mismatched state must return 400 and NOT abort the login.
+					if resp, reqErr := http.Get(redirectURI + "?code=evil&state=wrong"); reqErr == nil {
+						wrongStatus = resp.StatusCode
+						_ = resp.Body.Close()
+					}
+					// 2. Missing state with error param must also return 400 and NOT abort.
+					if resp, reqErr := http.Get(redirectURI + "?error=access_denied"); reqErr == nil {
+						missingStatus = resp.StatusCode
+						_ = resp.Body.Close()
+					}
+					// 3. Legitimate callback with matching state succeeds.
+					if resp, reqErr := http.Get(redirectURI + "?code=good-after-bogus&state=" + url.QueryEscape(validState)); reqErr == nil {
 						_ = resp.Body.Close()
 					}
 				}()
 				return nil
 			},
 		})
-		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "state") {
-			t.Fatalf("expected state mismatch error, got %v", err)
+		if err != nil {
+			t.Fatalf("expected LoginBrowser to ignore wrong-state probes and succeed, got %v", err)
 		}
-		if HasToken(srv.URL) {
-			t.Fatal("token must not be saved after state mismatch")
+		if wrongStatus != http.StatusBadRequest || missingStatus != http.StatusBadRequest {
+			t.Fatalf("expected 400 for wrong/missing state probes, got wrong=%d missing=%d", wrongStatus, missingStatus)
+		}
+		if gotCode != "good-after-bogus" || tok.AccessToken != "good-browser-access" {
+			t.Fatalf("unexpected exchange result: code=%q tok=%+v", gotCode, tok)
 		}
 	})
 }
@@ -610,6 +639,57 @@ func TestLoginDeviceFlowPendingSlowDownAndErrors(t *testing.T) {
 					t.Fatalf("expected LoginDevice to reject %s", tc.name)
 				}
 			})
+		}
+	})
+
+	t.Run("survives transient 502 error followed by authorization_pending and token success", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+		polls := 0
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/oauth/device/code":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"device_code":      "dev-transient",
+					"user_code":        "TRAN-1234",
+					"verification_uri": srv.URL + "/device",
+					"expires_in":       300,
+					"interval":         1,
+				})
+			case "/oauth/token":
+				polls++
+				switch polls {
+				case 1:
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = w.Write([]byte(`bad gateway`))
+				case 2:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"authorization_pending"}`))
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"access_token":"recovered-access","refresh_token":"recovered-refresh","expires_in":3600}`))
+				}
+			case "/oauth/userinfo":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"email":"resilient@laevitas.ch"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		tok, err := LoginDevice(context.Background(), DeviceLoginOptions{
+			Origin: srv.URL,
+			Sleep:  func(_ context.Context, _ time.Duration) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("LoginDevice should survive transient 502, got %v", err)
+		}
+		if polls != 3 || tok.AccessToken != "recovered-access" {
+			t.Fatalf("polls=%d tok=%+v", polls, tok)
 		}
 	})
 }
@@ -1111,4 +1191,68 @@ func TestInvalidGrantConditionalDeletePreservesNewerToken(t *testing.T) {
 			t.Fatalf("newer token file must be preserved when refresh token differs: err=%v stored=%+v", loadErr, stored)
 		}
 	})
+}
+
+func TestUpdateTokenMetadataPreservesRotatedTokensAndRespectsLogout(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+	origin := "https://apiv2.laevitas.ch"
+	exp := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+
+	// Initial stale token that a caller like `whoami` might have read earlier.
+	if err := SaveToken(&Token{
+		Origin:       origin,
+		ClientID:     DefaultClientID,
+		AccessToken:  "stale-access-v1",
+		RefreshToken: "stale-refresh-v1",
+		Scope:        DefaultScope,
+		ExpiresAt:    exp,
+		Email:        "old@laevitas.ch",
+		UserID:       "usr-old",
+		Plan:         "free",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate another process rotating the access/refresh tokens on disk.
+	if err := SaveToken(&Token{
+		Origin:       origin,
+		ClientID:     DefaultClientID,
+		AccessToken:  "rotated-access-v2",
+		RefreshToken: "rotated-refresh-v2",
+		Scope:        DefaultScope,
+		ExpiresAt:    exp.Add(1 * time.Hour),
+		Email:        "old@laevitas.ch",
+		UserID:       "usr-old",
+		Plan:         "free",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// UpdateTokenMetadata must merge ONLY email/userID/plan without touching rotated tokens.
+	if err := UpdateTokenMetadata(context.Background(), origin, "new@laevitas.ch", "usr-new", "enterprise"); err != nil {
+		t.Fatalf("UpdateTokenMetadata failed: %v", err)
+	}
+
+	disk, err := LoadToken(origin)
+	if err != nil {
+		t.Fatalf("LoadToken failed: %v", err)
+	}
+	if disk.AccessToken != "rotated-access-v2" || disk.RefreshToken != "rotated-refresh-v2" {
+		t.Fatalf("UpdateTokenMetadata clobbered rotated tokens: %+v", disk)
+	}
+	if disk.Email != "new@laevitas.ch" || disk.UserID != "usr-new" || disk.Plan != "enterprise" {
+		t.Fatalf("UpdateTokenMetadata did not update metadata: %+v", disk)
+	}
+
+	// If the user logged out concurrently, UpdateTokenMetadata must be a no-op and never recreate the file.
+	if err := ClearToken(origin); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateTokenMetadata(context.Background(), origin, "ghost@laevitas.ch", "usr-ghost", "pro"); err != nil {
+		t.Fatalf("UpdateTokenMetadata after logout returned error: %v", err)
+	}
+	if HasToken(origin) {
+		t.Fatal("UpdateTokenMetadata must not resurrect a logged-out token file")
+	}
 }

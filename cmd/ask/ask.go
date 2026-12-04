@@ -861,7 +861,7 @@ func (c *askClient) sendMessageAndStream(
 		},
 	}
 
-	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions/"+sessionID+"/messages", payload, "text/event-stream, application/json")
+	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions/"+url.PathEscape(sessionID)+"/messages", payload, "text/event-stream, application/json")
 	if err != nil {
 		return nil, err
 	}

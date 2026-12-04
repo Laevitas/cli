@@ -104,15 +104,11 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 		q := r.URL.Query()
 		gotState := q.Get("state")
 		if !ValidateState(pkce.State, gotState) {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			// Ignore unsolicited, stale-tab, or mismatched-state callbacks without
+			// aborting the active login listener waiting for the real browser redirect.
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(callbackErrorHTML))
-			deliver(callbackResult{err: &AuthError{
-				CodeStr:    ErrCodeOAuthError,
-				StatusCode: http.StatusBadRequest,
-				Message:    "OAuth callback state mismatch; login aborted for security.",
-				Suggestion: "Retry `laevitas login`.",
-			}})
+			_, _ = w.Write([]byte("Invalid OAuth state"))
 			return
 		}
 		if errCode := SanitizeTerminalText(q.Get("error")); errCode != "" {
@@ -354,6 +350,9 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 		sleepFn = sleepContext
 	}
 
+	const maxConsecutiveTransient = 3
+	consecutiveTransient := 0
+
 	interval := time.Duration(intervalSecs) * time.Second
 	deadline := time.Now().Add(time.Duration(expiresIn) * time.Second)
 
@@ -381,8 +380,32 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 			"client_id":   {clientID},
 		}, opts.HTTPClient)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				return nil, err
+			}
+			var authErr *AuthError
+			if errors.As(err, &authErr) {
+				return nil, err
+			}
+			consecutiveTransient++
+			if consecutiveTransient > maxConsecutiveTransient {
+				return nil, err
+			}
+			continue
 		}
+		if pollStatus >= 500 && pollStatus <= 599 {
+			consecutiveTransient++
+			if consecutiveTransient > maxConsecutiveTransient {
+				return nil, &AuthError{
+					CodeStr:    ErrCodeOAuthError,
+					StatusCode: pollStatus,
+					Message:    fmt.Sprintf("Device token polling failed after repeated server errors (HTTP %d).", pollStatus),
+					Suggestion: "Run `laevitas login --device` to try again.",
+				}
+			}
+			continue
+		}
+		consecutiveTransient = 0
 
 		tr, parseErr := parseTokenResponse(pollStatus, pollBody)
 		if pollStatus >= 200 && pollStatus < 300 && parseErr == nil && tr != nil && strings.TrimSpace(tr.AccessToken) != "" {

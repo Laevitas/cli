@@ -217,12 +217,9 @@ func resolveWhoAmI(cmd *cobra.Command, cfg *internalConfig.Config) (*whoamiResul
 				res.ExpiresAt = strings.TrimSpace(info.ExpiresAt)
 			}
 
-			// Refresh cached account metadata locally if anything changed.
+			// Refresh cached account metadata under lock without ever overwriting rotated tokens.
 			if res.Email != tok.Email || res.UserID != tok.UserID || res.Plan != tok.Plan {
-				tok.Email = res.Email
-				tok.UserID = res.UserID
-				tok.Plan = res.Plan
-				_ = oauth.SaveToken(tok)
+				_ = oauth.UpdateTokenMetadata(cmd.Context(), tok.Origin, res.Email, res.UserID, res.Plan)
 			}
 		}
 

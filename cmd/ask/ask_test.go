@@ -694,4 +694,33 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 			t.Fatalf("expected laevitas login (--device) suggestion, got %q", cliErr.Suggestion)
 		}
 	})
+
+	t.Run("path-escapes --session values containing slashes or traversal", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		var gotEscapedPath string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotEscapedPath = r.URL.EscapedPath()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r-esc\",\"status\":\"done\",\"text\":\"Escaped OK\"}\n\n")
+		}))
+		defer server.Close()
+
+		_, err := Run(context.Background(), Options{
+			Question:   "ping",
+			SessionID:  "../other",
+			BackendURL: server.URL,
+			JSONOutput: true,
+			Out:        &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		want := "/assistant/sessions/..%2Fother/messages"
+		if gotEscapedPath != want {
+			t.Fatalf("EscapedPath = %q, want %q (must percent-escape --session)", gotEscapedPath, want)
+		}
+	})
 }
