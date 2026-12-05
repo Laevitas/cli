@@ -392,7 +392,6 @@ test('OAuth scope negotiation filters default browser scopes against discovery s
     expectedRedirectUri: 'https://terminal.laevitas.ch/oauth/callback',
     pageLocation: { hostname: 'terminal.laevitas.ch', origin: 'https://terminal.laevitas.ch' },
     fetchImpl: prodDiscoveryFetch,
-    now,
   });
   assert.equal(session.scope, 'read');
 
