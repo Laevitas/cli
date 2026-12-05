@@ -23,6 +23,8 @@ import {
   isAllowedBackendOrigin,
   isAllowedOAuthOrigin,
   loadOAuthSession,
+  negotiateOAuthScope,
+  prepareOAuthLogin,
   redirectUriForOrigin,
   saveOAuthSession,
   savePendingTransaction,
@@ -328,4 +330,86 @@ test('OAuth PKCE S256, state constant-time check, origin mapping, and single-use
   assert.equal(loadOAuthSession(store, 'https://apiv2.laevitas.ch', now)?.access_token, 'tok-123');
   assert.equal(loadOAuthSession(store, 'https://apiv2.laevitas.ch', now + 120_000), null);
   assert.equal(store.getItem(OAUTH_SESSION_KEY), null);
+});
+
+test('OAuth scope negotiation filters default browser scopes against discovery scopes_supported', async () => {
+  assert.equal(negotiateOAuthScope('', OAUTH_SCOPES, ['read', 'mcp:tools', 'offline_access']), 'read');
+  assert.equal(negotiateOAuthScope('', OAUTH_SCOPES, ['read', 'mcp:tools', 'ask', 'offline_access']), 'read ask');
+  assert.equal(negotiateOAuthScope('', OAUTH_SCOPES, []), 'read ask');
+  assert.equal(negotiateOAuthScope('read custom', OAUTH_SCOPES, ['read']), 'read custom');
+
+  const prodStore = memoryStorage();
+  const prodDiscoveryFetch = async url => {
+    if (url.endsWith('/.well-known/oauth-authorization-server')) {
+      return {
+        status: 200,
+        json: async () => ({
+          issuer: 'https://apiv2.laevitas.ch',
+          authorization_endpoint: 'https://apiv2.laevitas.ch/oauth/authorize',
+          token_endpoint: 'https://apiv2.laevitas.ch/oauth/token',
+          userinfo_endpoint: 'https://apiv2.laevitas.ch/oauth/userinfo',
+          scopes_supported: ['read', 'mcp:tools', 'offline_access'],
+        }),
+      };
+    }
+    if (url.endsWith('/oauth/token')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: 'prod-read-only-tok',
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }),
+      };
+    }
+    if (url.endsWith('/oauth/userinfo')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ sub: 'usr-prod', email: 'prod@laevitas.ch', plan: 'pro' }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const prepared = await prepareOAuthLogin({
+    oauthOrigin: 'https://apiv2.laevitas.ch',
+    pageLocation: { hostname: 'terminal.laevitas.ch', origin: 'https://terminal.laevitas.ch' },
+    storage: prodStore,
+    fetchImpl: prodDiscoveryFetch,
+  });
+  assert.equal(prepared.scope, 'read');
+  assert.equal(new URL(prepared.authorizeUrl).searchParams.get('scope'), 'read');
+
+  const pending = consumePendingTransaction(prodStore);
+  assert.equal(pending.scope, 'read');
+
+  const { session } = await exchangeAuthorizationCode({
+    code: 'prod-auth-code',
+    state: pending.state,
+    pending,
+    expectedRedirectUri: 'https://terminal.laevitas.ch/oauth/callback',
+    pageLocation: { hostname: 'terminal.laevitas.ch', origin: 'https://terminal.laevitas.ch' },
+    fetchImpl: prodDiscoveryFetch,
+  });
+  assert.equal(session.scope, 'read');
+
+  // When scopes_supported includes ask, browser terminal requests read ask.
+  const devStore = memoryStorage();
+  const devPrepared = await prepareOAuthLogin({
+    oauthOrigin: 'https://apiv2.devitas.ch',
+    pageLocation: { hostname: 'terminal.devitas.ch', origin: 'https://terminal.devitas.ch' },
+    storage: devStore,
+    fetchImpl: async () => ({
+      status: 200,
+      json: async () => ({
+        issuer: 'https://apiv2.devitas.ch',
+        authorization_endpoint: 'https://apiv2.devitas.ch/oauth/authorize',
+        scopes_supported: ['read', 'mcp:tools', 'ask', 'offline_access'],
+      }),
+    }),
+  });
+  assert.equal(devPrepared.scope, 'read ask');
+  assert.equal(new URL(devPrepared.authorizeUrl).searchParams.get('scope'), 'read ask');
 });

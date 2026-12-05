@@ -243,7 +243,13 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 			}
 		}
 		if sessionID == "" {
-			if latestID, latestAgent, err := c.fetchLatestSession(ctx); err == nil && latestID != "" {
+			latestID, latestAgent, err := c.fetchLatestSession(ctx)
+			if err != nil {
+				var cliErr *cmdutil.CLIError
+				if errors.As(err, &cliErr) && cliErr.Code() == cmdutil.ErrCodeAskUnavailable {
+					return nil, cliErr
+				}
+			} else if latestID != "" {
 				sessionID = latestID
 				if agentID == "" {
 					agentID = latestAgent
@@ -254,6 +260,7 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 
 	// 2. Create a new session if none resolved
 	if sessionID == "" {
+		explicitAgent := agentID != ""
 		if agentID == "" {
 			resolvedAgent, err := c.resolveDefaultAgent(ctx)
 			if err != nil {
@@ -261,7 +268,7 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 			}
 			agentID = resolvedAgent
 		}
-		createdID, err := c.createSession(ctx, agentID)
+		createdID, err := c.createSession(ctx, agentID, explicitAgent)
 		if err != nil {
 			return nil, err
 		}
@@ -407,6 +414,9 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 		}
 		tok, err := oauth.RefreshAccessToken(ctx, oauthOrigin, httpClient, false)
 		if err == nil && tok != nil && strings.TrimSpace(tok.AccessToken) != "" {
+			if strings.TrimSpace(tok.Scope) != "" && !oauth.HasScope(tok.Scope, "ask") {
+				return nil, askUnavailableError(http.StatusForbidden)
+			}
 			return &userAuth{
 				accessToken:  tok.AccessToken,
 				refreshToken: tok.RefreshToken,
@@ -453,6 +463,19 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 		accessToken:  sess.AccessToken,
 		refreshToken: sess.RefreshToken,
 	}, nil
+}
+
+const askUnavailableMessage = "The assistant isn't available on this account yet."
+
+func askUnavailableError(status int) *cmdutil.CLIError {
+	if status <= 0 {
+		status = http.StatusForbidden
+	}
+	return &cmdutil.CLIError{
+		CodeStr:    cmdutil.ErrCodeAskUnavailable,
+		StatusCode: status,
+		Message:    askUnavailableMessage,
+	}
 }
 
 func askAuthRequiredError(msg string) *cmdutil.CLIError {
@@ -662,6 +685,9 @@ func (c *askClient) doRequest(ctx context.Context, method, path string, body any
 		if refErr != nil {
 			return nil, askAuthRequiredError("OAuth session expired and automatic refresh failed.")
 		}
+		if strings.TrimSpace(updated.Scope) != "" && !oauth.HasScope(updated.Scope, "ask") {
+			return nil, askUnavailableError(http.StatusForbidden)
+		}
 		c.auth.accessToken = updated.AccessToken
 		c.auth.refreshToken = updated.RefreshToken
 		c.auth.refreshed = true
@@ -733,8 +759,11 @@ func (c *askClient) fetchLatestSession(ctx context.Context) (string, string, err
 		resp.Body.Close()
 	}
 
+	if resp.StatusCode == http.StatusNotFound {
+		return "", "", askUnavailableError(http.StatusNotFound)
+	}
 	if resp.StatusCode >= 400 {
-		return "", "", mapHTTPError(resp.StatusCode, body)
+		return "", "", mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
 	}
 	type sessItem struct {
 		ID      string `json:"id"`
@@ -766,8 +795,11 @@ func (c *askClient) resolveDefaultAgent(ctx context.Context) (string, error) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusNotFound {
+		return "", askUnavailableError(http.StatusNotFound)
+	}
 	if resp.StatusCode >= 400 {
-		return "", mapHTTPError(resp.StatusCode, body)
+		return "", mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
 	}
 
 	type agentItem struct {
@@ -804,7 +836,7 @@ func (c *askClient) resolveDefaultAgent(ctx context.Context) (string, error) {
 	return list[0].ID, nil
 }
 
-func (c *askClient) createSession(ctx context.Context, agentID string) (string, error) {
+func (c *askClient) createSession(ctx context.Context, agentID string, explicitAgent bool) (string, error) {
 	payload := map[string]any{"agent_id": agentID, "channel": "cli"}
 	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions", payload, "application/json")
 	if err != nil {
@@ -823,8 +855,13 @@ func (c *askClient) createSession(ctx context.Context, agentID string) (string, 
 		resp.Body.Close()
 	}
 
+	if resp.StatusCode == http.StatusNotFound {
+		if !explicitAgent || !strings.Contains(strings.ToLower(string(body)), "agent") {
+			return "", askUnavailableError(http.StatusNotFound)
+		}
+	}
 	if resp.StatusCode >= 400 {
-		return "", mapHTTPError(resp.StatusCode, body)
+		return "", mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
 	}
 
 	var parsed struct {
@@ -883,7 +920,7 @@ func (c *askClient) sendMessageAndStream(
 
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, mapHTTPError(resp.StatusCode, body)
+		return nil, mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
 	}
 
 	res := &AskResult{
@@ -1171,7 +1208,7 @@ func isDefinitionStep(parts ...string) bool {
 
 // ─── Error mapping & JSON output ────────────────────────────────────────────
 
-func mapHTTPError(status int, body []byte) *cmdutil.CLIError {
+func mapHTTPError(status int, body []byte, wwwAuth string) *cmdutil.CLIError {
 	var parsed struct {
 		Code    string `json:"code"`
 		Error   any    `json:"error"`
@@ -1207,14 +1244,11 @@ func mapHTTPError(status int, body []byte) *cmdutil.CLIError {
 		return askAuthRequiredError(msg)
 
 	case http.StatusForbidden:
-		combined := strings.ToLower(code + " " + parsed.Reason + " " + msg)
+		combined := strings.ToLower(code + " " + parsed.Reason + " " + msg + " " + wwwAuth)
 		suggestion := "Run `laevitas login` (or `laevitas login --device` for headless machines) to re-authenticate with the required permissions."
 		switch {
 		case strings.Contains(combined, "insufficient_scope") || strings.Contains(combined, "scope"):
-			if msg == "" {
-				msg = "Your OAuth session does not include the `ask` scope required for `laevitas ask`."
-			}
-			suggestion = "Run `laevitas login` (or `laevitas login --device`) to grant `ask` scope."
+			return askUnavailableError(http.StatusForbidden)
 		case strings.Contains(combined, "impersonat"):
 			if msg == "" {
 				msg = "Impersonated sessions cannot use `laevitas ask`."

@@ -194,6 +194,54 @@ func SplitScopes(scope string) []string {
 	return fields
 }
 
+// HasScope reports whether the space-separated OAuth scope string contains target.
+func HasScope(scope, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	for _, s := range SplitScopes(scope) {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+// NegotiateScope resolves the OAuth scope string to request during login.
+// When requested is non-empty (caller supplied an explicit custom scope), it is
+// returned as-is. Otherwise, when scopesSupported is non-empty (advertised via
+// RFC 8414 discovery), defaultScope is filtered to only scopes present in
+// scopesSupported while preserving order. If scopesSupported is empty or yields
+// no overlap, defaultScope is returned unchanged.
+func NegotiateScope(requested, defaultScope string, scopesSupported []string) string {
+	if trimmed := strings.TrimSpace(requested); trimmed != "" {
+		return trimmed
+	}
+	if len(scopesSupported) == 0 {
+		return defaultScope
+	}
+	supported := make(map[string]struct{}, len(scopesSupported))
+	for _, s := range scopesSupported {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			supported[trimmed] = struct{}{}
+		}
+	}
+	if len(supported) == 0 {
+		return defaultScope
+	}
+	var kept []string
+	for _, tok := range SplitScopes(defaultScope) {
+		if _, ok := supported[tok]; ok {
+			kept = append(kept, tok)
+		}
+	}
+	if len(kept) == 0 {
+		return defaultScope
+	}
+	return strings.Join(kept, " ")
+}
+
 // BrowserLoginOptions configures the interactive browser PKCE login flow.
 type BrowserLoginOptions struct {
 	Origin         string

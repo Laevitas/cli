@@ -11,12 +11,13 @@ import (
 
 // Metadata holds OAuth 2.0 Authorization Server Metadata (RFC 8414).
 type Metadata struct {
-	Issuer                      string `json:"issuer,omitempty"`
-	AuthorizationEndpoint       string `json:"authorization_endpoint"`
-	TokenEndpoint               string `json:"token_endpoint"`
-	RevocationEndpoint          string `json:"revocation_endpoint"`
-	UserInfoEndpoint            string `json:"userinfo_endpoint"`
-	DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
+	Issuer                      string   `json:"issuer,omitempty"`
+	AuthorizationEndpoint       string   `json:"authorization_endpoint"`
+	TokenEndpoint               string   `json:"token_endpoint"`
+	RevocationEndpoint          string   `json:"revocation_endpoint"`
+	UserInfoEndpoint            string   `json:"userinfo_endpoint"`
+	DeviceAuthorizationEndpoint string   `json:"device_authorization_endpoint"`
+	ScopesSupported             []string `json:"scopes_supported,omitempty"`
 }
 
 // DefaultHTTPClient returns a hardened HTTP client for OAuth requests:
@@ -134,6 +135,17 @@ func Discover(ctx context.Context, origin string, httpClient *http.Client) (*Met
 	}
 	if err := applyEndpoint(&meta.DeviceAuthorizationEndpoint, discovered.DeviceAuthorizationEndpoint); err != nil {
 		return nil, err
+	}
+	if len(discovered.ScopesSupported) > 0 {
+		scopes := make([]string, 0, len(discovered.ScopesSupported))
+		for _, s := range discovered.ScopesSupported {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				scopes = append(scopes, trimmed)
+			}
+		}
+		if len(scopes) > 0 {
+			meta.ScopesSupported = scopes
+		}
 	}
 
 	return meta, nil

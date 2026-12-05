@@ -171,6 +171,7 @@ export async function discoverOAuthEndpoints(oauthOrigin, fetchImpl = globalThis
     tokenEndpoint: `${canonical}/oauth/token`,
     revocationEndpoint: `${canonical}/oauth/revoke`,
     userinfoEndpoint: `${canonical}/oauth/userinfo`,
+    scopesSupported: [],
   };
   let response;
   try {
@@ -213,7 +214,29 @@ export async function discoverOAuthEndpoints(oauthOrigin, fetchImpl = globalThis
       endpoints[localKey] = validatePinnedEndpoint(meta[remoteKey], canonical);
     }
   }
+  if (Array.isArray(meta.scopes_supported)) {
+    endpoints.scopesSupported = meta.scopes_supported
+      .filter(s => typeof s === 'string' && s.trim())
+      .map(s => s.trim());
+  }
   return endpoints;
+}
+
+export function negotiateOAuthScope(requestedScope = '', defaultScope = OAUTH_SCOPES, scopesSupported = []) {
+  const explicit = typeof requestedScope === 'string' ? requestedScope.trim() : '';
+  if (explicit) return explicit;
+  if (!Array.isArray(scopesSupported) || scopesSupported.length === 0) return defaultScope;
+  const supported = new Set(
+    scopesSupported
+      .filter(s => typeof s === 'string' && s.trim())
+      .map(s => s.trim()),
+  );
+  if (supported.size === 0) return defaultScope;
+  const filtered = String(defaultScope || '')
+    .trim()
+    .split(/\s+/)
+    .filter(s => s && supported.has(s));
+  return filtered.length > 0 ? filtered.join(' ') : defaultScope;
 }
 
 export function buildAuthorizeURL({
@@ -236,13 +259,17 @@ export function buildAuthorizeURL({
 }
 
 export function savePendingTransaction(storage, tx) {
-  storage.setItem(PENDING_TX_KEY, JSON.stringify({
+  const payload = {
     codeVerifier: tx.codeVerifier,
     state: tx.state,
     oauthOrigin: tx.oauthOrigin,
     redirectUri: tx.redirectUri,
     createdAt: tx.createdAt ?? Date.now(),
-  }));
+  };
+  if (typeof tx.scope === 'string' && tx.scope.trim()) {
+    payload.scope = tx.scope.trim();
+  }
+  storage.setItem(PENDING_TX_KEY, JSON.stringify(payload));
 }
 
 export function consumePendingTransaction(storage) {
@@ -348,6 +375,7 @@ export async function prepareOAuthLogin({
   pageLocation = globalThis.location,
   storage,
   fetchImpl = globalThis.fetch,
+  scope: requestedScope = '',
 }) {
   if (!isAllowedOAuthOrigin(oauthOrigin, pageLocation)) {
     throw new Error(`Refused OAuth sign-in for untrusted origin ${sanitizeOAuthText(oauthOrigin)}.`);
@@ -356,11 +384,13 @@ export async function prepareOAuthLogin({
   const redirectUri = redirectUriForOrigin(pageLocation.origin);
   const pkce = await generatePKCEAndState();
   const endpoints = await discoverOAuthEndpoints(canonical, fetchImpl);
+  const scope = negotiateOAuthScope(requestedScope, OAUTH_SCOPES, endpoints.scopesSupported);
   savePendingTransaction(storage, {
     codeVerifier: pkce.codeVerifier,
     state: pkce.state,
     oauthOrigin: canonical,
     redirectUri,
+    scope,
     createdAt: Date.now(),
   });
   const authorizeUrl = buildAuthorizeURL({
@@ -369,9 +399,9 @@ export async function prepareOAuthLogin({
     codeChallenge: pkce.codeChallenge,
     state: pkce.state,
     clientId: OAUTH_CLIENT_ID,
-    scope: OAUTH_SCOPES,
+    scope,
   });
-  return { authorizeUrl, oauthOrigin: canonical, redirectUri };
+  return { authorizeUrl, oauthOrigin: canonical, redirectUri, scope };
 }
 
 export async function exchangeAuthorizationCode({
@@ -454,12 +484,15 @@ export async function exchangeAuthorizationCode({
     ? new Date(now + expiresIn * 1000).toISOString()
     : '';
 
+  const fallbackScope = typeof pending.scope === 'string' && pending.scope.trim()
+    ? pending.scope.trim()
+    : OAUTH_SCOPES;
   const session = {
     origin: canonical,
     client_id: OAUTH_CLIENT_ID,
     access_token: tokenData.access_token.trim(),
     refresh_token: typeof tokenData.refresh_token === 'string' ? tokenData.refresh_token.trim() : '',
-    scope: typeof tokenData.scope === 'string' && tokenData.scope.trim() ? tokenData.scope.trim() : OAUTH_SCOPES,
+    scope: typeof tokenData.scope === 'string' && tokenData.scope.trim() ? tokenData.scope.trim() : fallbackScope,
     expires_at: expiresAt,
     email: '',
     user_id: '',

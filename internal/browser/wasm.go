@@ -49,8 +49,12 @@ func ClearOAuth(origin string) {
 	bridge().Call("clearOAuth", origin)
 }
 
-func StartOAuthLogin(ctx context.Context, origin string) error {
-	ch := make(chan error, 1)
+func StartOAuthLogin(ctx context.Context, origin string) (string, error) {
+	type result struct {
+		scope string
+		err   error
+	}
+	ch := make(chan result, 1)
 	var ok, bad js.Func
 	var once sync.Once
 	release := func() {
@@ -59,9 +63,13 @@ func StartOAuthLogin(ctx context.Context, origin string) error {
 			bad.Release()
 		})
 	}
-	ok = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+	ok = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		defer release()
-		ch <- nil
+		scope := ""
+		if len(args) > 0 && args[0].Type() == js.TypeString {
+			scope = strings.TrimSpace(args[0].String())
+		}
+		ch <- result{scope: scope}
 		return nil
 	})
 	bad = js.FuncOf(func(_ js.Value, args []js.Value) any {
@@ -74,15 +82,15 @@ func StartOAuthLogin(ctx context.Context, origin string) error {
 				msg = strings.TrimSpace(args[0].String())
 			}
 		}
-		ch <- fmt.Errorf("%s", msg)
+		ch <- result{err: fmt.Errorf("%s", msg)}
 		return nil
 	})
 	bridge().Call("startOAuthLogin", origin).Call("then", ok).Call("catch", bad)
 	select {
-	case err := <-ch:
-		return err
+	case r := <-ch:
+		return r.scope, r.err
 	case <-ctx.Done():
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 }
 
