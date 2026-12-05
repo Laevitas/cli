@@ -18,6 +18,7 @@ const (
 	ErrCodeInteractiveRequired = "INTERACTIVE_REQUIRED"
 	ErrCodeInvalidOutputFormat = "INVALID_OUTPUT_FORMAT"
 	ErrCodeAskAuthRequired     = "ASK_AUTH_REQUIRED"
+	ErrCodeAskUnavailable      = "ASK_UNAVAILABLE"
 	ErrCodeAskPlanRequired     = "ASK_PLAN_REQUIRED"
 	ErrCodeAskCreditsExhausted = "ASK_CREDITS_EXHAUSTED"
 	ErrCodeAskStreamError      = "ASK_STREAM_ERROR"

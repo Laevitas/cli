@@ -640,13 +640,98 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 		}
 	})
 
-	t.Run("HTTP 403 insufficient_scope and impersonated map to ASK_AUTH_REQUIRED", func(t *testing.T) {
+	t.Run("HTTP 403 impersonated maps to ASK_AUTH_REQUIRED with login suggestion", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"impersonated","message":"Impersonated tokens are not allowed"}`))
+		}))
+		defer server.Close()
+
+		_, err := Run(context.Background(), Options{
+			Question:   "hello",
+			SessionID:  "sess-403",
+			BackendURL: server.URL,
+		})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("impersonated: expected 403 ASK_AUTH_REQUIRED, got %v", err)
+		}
+		if !strings.Contains(cliErr.Suggestion, "laevitas login") {
+			t.Fatalf("impersonated: expected laevitas login suggestion, got %q", cliErr.Suggestion)
+		}
+	})
+
+	t.Run("OAuth session without ask scope fails immediately without backend HTTP calls or login loop", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			body string
+			name  string
+			scope string
 		}{
-			{"insufficient_scope", `{"code":"insufficient_scope","message":"Missing ask scope"}`},
-			{"impersonated", `{"code":"impersonated","message":"Impersonated tokens are not allowed"}`},
+			{"native CLI prod scope", "read offline_access"},
+			{"browser terminal prod scope", "read"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+				t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+				t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+				backendHits := 0
+				backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					backendHits++
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer backendServer.Close()
+
+				if err := oauth.SaveToken(&oauth.Token{
+					Origin:       backendServer.URL,
+					ClientID:     oauth.DefaultClientID,
+					AccessToken:  "valid-prod-access-no-ask",
+					RefreshToken: "valid-prod-refresh",
+					Scope:        tc.scope,
+					ExpiresAt:    time.Now().UTC().Add(1 * time.Hour),
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				_, err := Run(context.Background(), Options{
+					Question:    "Where is BTC gamma flip?",
+					BackendURL:  backendServer.URL,
+					OAuthOrigin: backendServer.URL,
+				})
+				var cliErr *cmdutil.CLIError
+				if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskUnavailable || cliErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("expected 403 ASK_UNAVAILABLE, got %v", err)
+				}
+				if cliErr.Message != "The assistant isn't available on this account yet." {
+					t.Fatalf("unexpected message: %q", cliErr.Message)
+				}
+				combined := strings.ToLower(cliErr.Message + " " + cliErr.Suggestion)
+				if strings.Contains(combined, "log in again") || strings.Contains(combined, "laevitas login") {
+					t.Fatalf("missing ask scope error must not suggest logging in again: msg=%q suggestion=%q", cliErr.Message, cliErr.Suggestion)
+				}
+				if backendHits != 0 {
+					t.Fatalf("expected 0 backend HTTP calls when stored OAuth token lacks ask scope, got %d", backendHits)
+				}
+				stored, loadErr := oauth.LoadToken(backendServer.URL)
+				if loadErr != nil || stored.AccessToken != "valid-prod-access-no-ask" || stored.Scope != tc.scope {
+					t.Fatalf("stored OAuth session must be preserved: err=%v stored=%+v", loadErr, stored)
+				}
+			})
+		}
+	})
+
+	t.Run("HTTP 403 insufficient_scope returns unavailable message without login loop", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			body    string
+			wwwAuth string
+		}{
+			{"json insufficient_scope", `{"code":"insufficient_scope","message":"Missing ask scope"}`, ""},
+			{"WWW-Authenticate insufficient_scope", `{"error":"forbidden"}`, `Bearer error="insufficient_scope", scope="ask"`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
@@ -655,6 +740,9 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
+					if tc.wwwAuth != "" {
+						w.Header().Set("WWW-Authenticate", tc.wwwAuth)
+					}
 					w.WriteHeader(http.StatusForbidden)
 					_, _ = w.Write([]byte(tc.body))
 				}))
@@ -666,13 +754,61 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 					BackendURL: server.URL,
 				})
 				var cliErr *cmdutil.CLIError
-				if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
-					t.Fatalf("%s: expected 403 ASK_AUTH_REQUIRED, got %v", tc.name, err)
+				if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskUnavailable || cliErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("%s: expected 403 ASK_UNAVAILABLE, got %v", tc.name, err)
 				}
-				if !strings.Contains(cliErr.Suggestion, "laevitas login") {
-					t.Fatalf("%s: expected laevitas login suggestion, got %q", tc.name, cliErr.Suggestion)
+				if cliErr.Message != "The assistant isn't available on this account yet." {
+					t.Fatalf("%s: unexpected message %q", tc.name, cliErr.Message)
+				}
+				combined := strings.ToLower(cliErr.Message + " " + cliErr.Suggestion)
+				if strings.Contains(combined, "log in again") || strings.Contains(combined, "laevitas login") {
+					t.Fatalf("%s: error must not suggest logging in again: msg=%q suggestion=%q", tc.name, cliErr.Message, cliErr.Suggestion)
 				}
 			})
+		}
+	})
+
+	t.Run("HTTP 404 on unmounted /assistant/agents returns unavailable without masking explicit --session 404", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+		unmountedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"statusCode":404,"message":"Cannot GET /assistant/agents","error":"Not Found"}`))
+		}))
+		defer unmountedServer.Close()
+
+		_, err := Run(context.Background(), Options{
+			Question:   "hello",
+			BackendURL: unmountedServer.URL,
+		})
+		var cliErr *cmdutil.CLIError
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskUnavailable || cliErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 ASK_UNAVAILABLE on unmounted /assistant/agents, got %v", err)
+		}
+		if cliErr.Message != "The assistant isn't available on this account yet." {
+			t.Fatalf("unexpected message: %q", cliErr.Message)
+		}
+
+		badSessionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"session not found"}`))
+		}))
+		defer badSessionServer.Close()
+
+		_, err = Run(context.Background(), Options{
+			Question:   "hello",
+			SessionID:  "nonexistent-session",
+			BackendURL: badSessionServer.URL,
+		})
+		if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskStreamError || cliErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 ASK_STREAM_ERROR for explicit --session 404, got %v", err)
+		}
+		if !strings.Contains(strings.ToLower(cliErr.Message), "session not found") {
+			t.Fatalf("explicit --session 404 was masked: %q", cliErr.Message)
 		}
 	})
 

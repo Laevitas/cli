@@ -16,8 +16,8 @@ func Clear()                                 {}
 func CurrentOAuth(string) (OAuthToken, bool) { return OAuthToken{}, false }
 func SaveOAuth(OAuthToken)                   {}
 func ClearOAuth(string)                      {}
-func StartOAuthLogin(context.Context, string) error {
-	return fmt.Errorf("browser OAuth login is unavailable")
+func StartOAuthLogin(context.Context, string) (string, error) {
+	return "", fmt.Errorf("browser OAuth login is unavailable")
 }
 func Login(context.Context, string) (Session, error) {
 	return Session{}, fmt.Errorf("browser wallet is unavailable")

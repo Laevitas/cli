@@ -68,7 +68,7 @@ onmessage = async ({ data }) => {
     const callbacks = pending.get(data.id); if (!callbacks) return;
     pending.delete(data.id);
     if (data.error) callbacks.reject(new Error(String(data.error)));
-    else callbacks.resolve('');
+    else callbacks.resolve(String(data.scope || ''));
     return;
   }
   if (data.type !== 'run' || active) return;

@@ -1723,3 +1723,225 @@ func TestBrowserRedirectURIAndTerminalClientLifecycle(t *testing.T) {
 		t.Fatal("expected stale access-only token to be cleared on forceRefresh=true")
 	}
 }
+
+func TestNegotiateScopeAndHasScope(t *testing.T) {
+	if !HasScope("read ask offline_access", "ask") {
+		t.Fatal("expected HasScope to match ask")
+	}
+	if HasScope("read offline_access", "ask") {
+		t.Fatal("expected HasScope to return false when ask is absent")
+	}
+	if HasScope("read ask_extra offline_access", "ask") {
+		t.Fatal("expected HasScope not to match partial token")
+	}
+	if HasScope("", "ask") || HasScope("read ask", "") {
+		t.Fatal("expected HasScope to return false for empty inputs")
+	}
+
+	cases := []struct {
+		name      string
+		requested string
+		def       string
+		supported []string
+		want      string
+	}{
+		{
+			name:      "prod scopes_supported omits ask for CLI",
+			def:       DefaultScope,
+			supported: []string{"read", "mcp:tools", "offline_access"},
+			want:      "read offline_access",
+		},
+		{
+			name:      "dev scopes_supported includes ask for CLI",
+			def:       DefaultScope,
+			supported: []string{"read", "mcp:tools", "ask", "offline_access"},
+			want:      "read ask offline_access",
+		},
+		{
+			name:      "prod scopes_supported omits ask for browser terminal",
+			def:       BrowserScope,
+			supported: []string{"read", "mcp:tools", "offline_access"},
+			want:      "read",
+		},
+		{
+			name:      "dev scopes_supported includes ask for browser terminal",
+			def:       BrowserScope,
+			supported: []string{"read", "mcp:tools", "ask", "offline_access"},
+			want:      "read ask",
+		},
+		{
+			name:      "empty scopes_supported falls back to default",
+			def:       DefaultScope,
+			supported: nil,
+			want:      DefaultScope,
+		},
+		{
+			name:      "explicit custom scope overrides scopes_supported",
+			requested: "read custom_scope",
+			def:       DefaultScope,
+			supported: []string{"read", "offline_access"},
+			want:      "read custom_scope",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NegotiateScope(tc.requested, tc.def, tc.supported); got != tc.want {
+				t.Fatalf("NegotiateScope(%q, %q, %v) = %q, want %q", tc.requested, tc.def, tc.supported, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoginBrowserAndDeviceScopeNegotiation(t *testing.T) {
+	cases := []struct {
+		name            string
+		scopesSupported []string
+		wantScope       string
+	}{
+		{
+			name:            "prod scopes_supported omits ask",
+			scopesSupported: []string{"read", "mcp:tools", "offline_access"},
+			wantScope:       "read offline_access",
+		},
+		{
+			name:            "dev scopes_supported includes ask",
+			scopesSupported: []string{"read", "mcp:tools", "ask", "offline_access"},
+			wantScope:       "read ask offline_access",
+		},
+		{
+			name:            "omitted scopes_supported falls back to DefaultScope",
+			scopesSupported: nil,
+			wantScope:       DefaultScope,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("browser/"+tc.name, func(t *testing.T) {
+			t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+			var gotAuthorizeScope string
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server":
+					w.Header().Set("Content-Type", "application/json")
+					payload := map[string]any{
+						"issuer":                 srv.URL,
+						"authorization_endpoint": srv.URL + "/oauth/authorize",
+						"token_endpoint":         srv.URL + "/oauth/token",
+						"userinfo_endpoint":      srv.URL + "/oauth/userinfo",
+					}
+					if tc.scopesSupported != nil {
+						payload["scopes_supported"] = tc.scopesSupported
+					}
+					_ = json.NewEncoder(w).Encode(payload)
+				case "/oauth/token":
+					w.Header().Set("Content-Type", "application/json")
+					// Deliberately omit "scope" in token response to verify finalized token uses negotiated scope.
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "browser-scope-access",
+						"refresh_token": "browser-scope-refresh",
+						"expires_in":    3600,
+					})
+				case "/oauth/userinfo":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"email": "user@laevitas.ch"})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			tok, err := LoginBrowser(context.Background(), BrowserLoginOptions{
+				Origin:  srv.URL,
+				Timeout: 10 * time.Second,
+				OpenBrowser: func(authURL string) error {
+					u, parseErr := url.Parse(authURL)
+					if parseErr != nil {
+						t.Errorf("invalid authURL: %v", parseErr)
+						return nil
+					}
+					q := u.Query()
+					gotAuthorizeScope = q.Get("scope")
+					callbackURL := q.Get("redirect_uri") + "?code=scope-code&state=" + url.QueryEscape(q.Get("state"))
+					go func() {
+						if resp, reqErr := http.Get(callbackURL); reqErr == nil {
+							_ = resp.Body.Close()
+						}
+					}()
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("LoginBrowser failed: %v", err)
+			}
+			if gotAuthorizeScope != tc.wantScope {
+				t.Fatalf("authorize scope = %q, want %q", gotAuthorizeScope, tc.wantScope)
+			}
+			if tok.Scope != tc.wantScope {
+				t.Fatalf("persisted token scope = %q, want %q", tok.Scope, tc.wantScope)
+			}
+		})
+
+		t.Run("device/"+tc.name, func(t *testing.T) {
+			t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+
+			var gotDeviceScope string
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server":
+					w.Header().Set("Content-Type", "application/json")
+					payload := map[string]any{
+						"issuer":                        srv.URL,
+						"device_authorization_endpoint": srv.URL + "/oauth/device/code",
+						"token_endpoint":                srv.URL + "/oauth/token",
+						"userinfo_endpoint":             srv.URL + "/oauth/userinfo",
+					}
+					if tc.scopesSupported != nil {
+						payload["scopes_supported"] = tc.scopesSupported
+					}
+					_ = json.NewEncoder(w).Encode(payload)
+				case "/oauth/device/code":
+					_ = r.ParseForm()
+					gotDeviceScope = r.FormValue("scope")
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"device_code":      "dev-scope-code",
+						"user_code":        "SCOP-1234",
+						"verification_uri": srv.URL + "/oauth/device",
+						"expires_in":       300,
+						"interval":         1,
+					})
+				case "/oauth/token":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  "device-scope-access",
+						"refresh_token": "device-scope-refresh",
+						"expires_in":    3600,
+					})
+				case "/oauth/userinfo":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"email": "user@laevitas.ch"})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			tok, err := LoginDevice(context.Background(), DeviceLoginOptions{
+				Origin: srv.URL,
+				Sleep:  func(_ context.Context, _ time.Duration) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("LoginDevice failed: %v", err)
+			}
+			if gotDeviceScope != tc.wantScope {
+				t.Fatalf("device/code scope = %q, want %q", gotDeviceScope, tc.wantScope)
+			}
+			if tok.Scope != tc.wantScope {
+				t.Fatalf("persisted device token scope = %q, want %q", tok.Scope, tc.wantScope)
+			}
+		})
+	}
+}

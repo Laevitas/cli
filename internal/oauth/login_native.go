@@ -82,10 +82,6 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 	if clientID == "" {
 		clientID = DefaultClientID
 	}
-	scope := strings.TrimSpace(opts.Scope)
-	if scope == "" {
-		scope = DefaultScope
-	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultBrowserLoginTimeout
@@ -98,6 +94,7 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 	if err := ValidateEndpointForOrigin(meta.AuthorizationEndpoint, canonical); err != nil {
 		return nil, err
 	}
+	scope := NegotiateScope(opts.Scope, DefaultScope, meta.ScopesSupported)
 
 	pkce, err := GeneratePKCE()
 	if err != nil {
@@ -349,15 +346,12 @@ func LoginDevice(ctx context.Context, opts DeviceLoginOptions) (*Token, error) {
 	if clientID == "" {
 		clientID = DefaultClientID
 	}
-	scope := strings.TrimSpace(opts.Scope)
-	if scope == "" {
-		scope = DefaultScope
-	}
 
 	meta, err := Discover(ctx, canonical, opts.HTTPClient)
 	if err != nil {
 		return nil, err
 	}
+	scope := NegotiateScope(opts.Scope, DefaultScope, meta.ScopesSupported)
 
 	status, body, err := postFormJSON(ctx, meta.DeviceAuthorizationEndpoint, canonical, url.Values{
 		"client_id": {clientID},

@@ -5,6 +5,7 @@ package oauth
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/laevitas/cli/internal/browser"
 )
@@ -18,7 +19,8 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := browser.StartOAuthLogin(ctx, canonical); err != nil {
+	negotiatedScope, err := browser.StartOAuthLogin(ctx, canonical)
+	if err != nil {
 		return nil, &AuthError{
 			CodeStr:    ErrCodeOAuthError,
 			StatusCode: http.StatusBadGateway,
@@ -26,10 +28,13 @@ func LoginBrowser(ctx context.Context, opts BrowserLoginOptions) (*Token, error)
 			Suggestion: "Run `laevitas login` in the browser terminal to retry.",
 		}
 	}
+	if strings.TrimSpace(negotiatedScope) == "" {
+		negotiatedScope = BrowserScope
+	}
 	return &Token{
 		Origin:   canonical,
 		ClientID: BrowserClientID,
-		Scope:    BrowserScope,
+		Scope:    negotiatedScope,
 	}, nil
 }
 
