@@ -66,25 +66,43 @@ func TestScanOutputFlagAndJSONErrorPrecedence(t *testing.T) {
 }
 
 func TestX402MaxUSDCFlagValidation(t *testing.T) {
-	f := rootCmd.PersistentFlags().Lookup("x402-max-usdc")
-	if f == nil {
+	fCap := rootCmd.PersistentFlags().Lookup("x402-max-usdc")
+	if fCap == nil {
 		t.Fatal("missing global --x402-max-usdc flag")
+	}
+	fBudget := rootCmd.PersistentFlags().Lookup("x402-max-session-usdc")
+	if fBudget == nil {
+		t.Fatal("missing global --x402-max-session-usdc flag")
 	}
 	t.Cleanup(func() {
 		_ = rootCmd.PersistentFlags().Set("x402-max-usdc", "")
-		f.Changed = false
+		_ = rootCmd.PersistentFlags().Set("x402-max-session-usdc", "")
+		fCap.Changed = false
+		fBudget.Changed = false
 		x402MaxUSDC = ""
+		x402MaxSessionUSDC = ""
 		cmdutil.X402MaxUSDC = ""
+		cmdutil.X402MaxSessionUSDC = ""
 	})
 
 	if err := rootCmd.PersistentFlags().Set("x402-max-usdc", "2.50"); err != nil {
 		t.Fatalf("set valid flag: %v", err)
 	}
-	if err := rootCmd.PersistentPreRunE(rootCmd, nil); err != nil {
-		t.Fatalf("valid --x402-max-usdc failed PersistentPreRunE: %v", err)
+	if err := rootCmd.PersistentFlags().Set("x402-max-session-usdc", "25.00"); err != nil {
+		t.Fatalf("set valid session budget flag: %v", err)
 	}
-	if cmdutil.X402MaxUSDC != "2.50" {
-		t.Fatalf("cmdutil.X402MaxUSDC = %q, want 2.50", cmdutil.X402MaxUSDC)
+	if err := rootCmd.PersistentPreRunE(rootCmd, nil); err != nil {
+		t.Fatalf("valid flags failed PersistentPreRunE: %v", err)
+	}
+	if cmdutil.X402MaxUSDC != "2.50" || cmdutil.X402MaxSessionUSDC != "25.00" {
+		t.Fatalf("got cap=%q budget=%q, want 2.50 / 25.00", cmdutil.X402MaxUSDC, cmdutil.X402MaxSessionUSDC)
+	}
+
+	if err := rootCmd.PersistentFlags().Set("x402-max-usdc", "100.01"); err != nil {
+		t.Fatalf("set over-ceiling flag: %v", err)
+	}
+	if err := rootCmd.PersistentPreRunE(rootCmd, nil); err == nil || !strings.Contains(err.Error(), "$100.00") {
+		t.Fatalf("expected $100 hard-ceiling error, got: %v", err)
 	}
 
 	if err := rootCmd.PersistentFlags().Set("x402-max-usdc", "-1"); err != nil {
@@ -92,5 +110,13 @@ func TestX402MaxUSDCFlagValidation(t *testing.T) {
 	}
 	if err := rootCmd.PersistentPreRunE(rootCmd, nil); err == nil || !strings.Contains(err.Error(), "--x402-max-usdc") {
 		t.Fatalf("expected invalid --x402-max-usdc error, got: %v", err)
+	}
+
+	_ = rootCmd.PersistentFlags().Set("x402-max-usdc", "1.00")
+	if err := rootCmd.PersistentFlags().Set("x402-max-session-usdc", "500.01"); err != nil {
+		t.Fatalf("set over-ceiling session budget: %v", err)
+	}
+	if err := rootCmd.PersistentPreRunE(rootCmd, nil); err == nil || !strings.Contains(err.Error(), "$500.00") {
+		t.Fatalf("expected $500 session budget ceiling error, got: %v", err)
 	}
 }

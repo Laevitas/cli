@@ -146,20 +146,37 @@ func NewClient(cfg *config.Config) *Client {
 
 	// Initialize x402 payment client if wallet key is configured and not disabled
 	if useWallet {
-		maxCap := big.NewInt(x402.DefaultMaxAmountAtomic)
+		maxCap := new(big.Int).Set(x402.DefaultMaxAmountAtomic)
 		if cfg.X402MaxUSDC != "" {
-			parsedCap, capErr := x402.ParseUSDCAtomic(cfg.X402MaxUSDC)
+			parsedCap, capErr := x402.ParseAutomaticCapUSDC(cfg.X402MaxUSDC)
 			if capErr != nil {
 				c.paymentConfigErr = fmt.Errorf("invalid x402_max_usdc %q: %w", cfg.X402MaxUSDC, capErr)
 				fmt.Fprintf(os.Stderr, "\033[33m⚠ %s\033[0m\n", c.paymentConfigErr)
 			} else {
 				maxCap = parsedCap
+				x402.WarnAutomaticCapOnce(os.Stderr, maxCap)
+			}
+		}
+		var sessionBudget *big.Int
+		if c.paymentConfigErr == nil {
+			if cfg.X402MaxSessionUSDC != "" {
+				parsedBudget, budgetErr := x402.ParseSessionBudgetUSDC(cfg.X402MaxSessionUSDC)
+				if budgetErr != nil {
+					c.paymentConfigErr = fmt.Errorf("invalid x402_max_session_usdc %q: %w", cfg.X402MaxSessionUSDC, budgetErr)
+					fmt.Fprintf(os.Stderr, "\033[33m⚠ %s\033[0m\n", c.paymentConfigErr)
+				} else {
+					sessionBudget = parsedBudget
+				}
+			} else {
+				sessionBudget = x402.DefaultSessionBudget(maxCap)
 			}
 		}
 		if c.paymentConfigErr == nil {
 			pc, err := x402.NewPaymentClientWithOptions(cfg.WalletKey, x402.PaymentOptions{
-				MaxAmountAtomic: maxCap,
-				AllowTestnet:    isDevOrLocalBaseURL(c.baseURL),
+				MaxAmountAtomic:     maxCap,
+				SessionBudgetAtomic: sessionBudget,
+				UseProcessBudget:    true,
+				AllowTestnet:        isDevOrLocalBaseURL(c.baseURL),
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "\033[33m⚠ Invalid wallet key: %s\033[0m\n", err)

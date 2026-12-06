@@ -36,10 +36,11 @@ var (
 	// suppress sending it so the API returns every venue's listing.
 	// Concrete-instrument commands (snapshot, ohlcvt, etc.) still need
 	// some exchange so they fall back to the default unconditionally.
-	ExchangeExplicit bool
-	BaseURL          string
-	X402MaxUSDC      string
-	VerifiedOnly     bool
+	ExchangeExplicit   bool
+	BaseURL            string
+	X402MaxUSDC        string
+	X402MaxSessionUSDC string
+	VerifiedOnly       bool
 	// VerifiedOnlyExplicit is true when the caller explicitly passed
 	// --verified-only on the command line (including --verified-only=false).
 	VerifiedOnlyExplicit bool
@@ -99,6 +100,9 @@ func LoadConfig() (*config.Config, error) {
 	}
 	if X402MaxUSDC != "" {
 		cfg.X402MaxUSDC = X402MaxUSDC
+	}
+	if X402MaxSessionUSDC != "" {
+		cfg.X402MaxSessionUSDC = X402MaxSessionUSDC
 	}
 	return cfg, nil
 }

@@ -29,15 +29,16 @@ import (
 )
 
 var (
-	outputFormat  string
-	exchange      string
-	baseURL       string
-	x402MaxUSDC   string
-	verifiedOnly  bool
-	verbose       bool
-	noChart       bool
-	wide          bool
-	widthOverride int
+	outputFormat       string
+	exchange           string
+	baseURL            string
+	x402MaxUSDC        string
+	x402MaxSessionUSDC string
+	verifiedOnly       bool
+	verbose            bool
+	noChart            bool
+	wide               bool
+	widthOverride      int
 )
 
 const helpBanner = `  ██╗      █████╗ ███████╗██╗   ██╗██╗████████╗ █████╗ ███████╗
@@ -110,12 +111,22 @@ WebSocket protocol:  https://apiv2.laevitas.ch/websocket/`,
 
 		cmdutil.BaseURL = baseURL
 		if cmd.Flags().Changed("x402-max-usdc") || cmd.Root().PersistentFlags().Changed("x402-max-usdc") {
-			if _, err := x402.ParseUSDCAtomic(x402MaxUSDC); err != nil {
+			capAtomic, err := x402.ParseAutomaticCapUSDC(x402MaxUSDC)
+			if err != nil {
 				return fmt.Errorf("invalid --x402-max-usdc %q: %w", x402MaxUSDC, err)
 			}
+			x402.WarnAutomaticCapOnce(os.Stderr, capAtomic)
 			cmdutil.X402MaxUSDC = x402MaxUSDC
 		} else {
 			cmdutil.X402MaxUSDC = ""
+		}
+		if cmd.Flags().Changed("x402-max-session-usdc") || cmd.Root().PersistentFlags().Changed("x402-max-session-usdc") {
+			if _, err := x402.ParseSessionBudgetUSDC(x402MaxSessionUSDC); err != nil {
+				return fmt.Errorf("invalid --x402-max-session-usdc %q: %w", x402MaxSessionUSDC, err)
+			}
+			cmdutil.X402MaxSessionUSDC = x402MaxSessionUSDC
+		} else {
+			cmdutil.X402MaxSessionUSDC = ""
 		}
 		if cmd.Flags().Changed("verified-only") {
 			cmdutil.VerifiedOnly = verifiedOnly
@@ -211,7 +222,8 @@ Twitter:    https://twitter.com/laevitas1` + reset + `
 	rootCmd.PersistentFlags().StringVarP(&outputFormat, "output", "o", internalConfig.DefaultOutput, "Output format: auto, json, table, csv")
 	rootCmd.PersistentFlags().StringVar(&exchange, "exchange", "", "Exchange filter/override (market-dependent).")
 	rootCmd.PersistentFlags().StringVar(&baseURL, "base-url", "", "Override API base URL (overrides LAEVITAS_BASE_URL / LAEVITAS_API_BASE_URL)")
-	rootCmd.PersistentFlags().StringVar(&x402MaxUSDC, "x402-max-usdc", "", "Maximum USDC per automatic x402 payment (default 1.00; overrides LAEVITAS_X402_MAX_USDC)")
+	rootCmd.PersistentFlags().StringVar(&x402MaxUSDC, "x402-max-usdc", "", "Maximum USDC per automatic x402 payment (default 1.00, hard max 100.00; overrides LAEVITAS_X402_MAX_USDC)")
+	rootCmd.PersistentFlags().StringVar(&x402MaxSessionUSDC, "x402-max-session-usdc", "", "Maximum cumulative USDC per CLI process for automatic x402 payments (default 5x cap, hard max 500.00; overrides LAEVITAS_X402_MAX_SESSION_USDC)")
 	rootCmd.PersistentFlags().BoolVar(&verifiedOnly, "verified-only", false, "Withhold unverified fields from output (default true when LAEVITAS_AGENT=1)")
 	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false, "Show full HTTP request/response for debugging")
 	rootCmd.PersistentFlags().BoolVar(&noChart, "no-chart", false, "Disable inline charts for time-series data")

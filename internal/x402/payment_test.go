@@ -1,6 +1,7 @@
 package x402
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/x402-foundation/x402/go/v2/types"
 )
@@ -109,8 +111,11 @@ func TestNewPaymentClientOptionsValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPaymentClient: %v", err)
 	}
-	if pc.MaxAmountAtomic().Int64() != DefaultMaxAmountAtomic {
-		t.Fatalf("default cap = %s, want %d", pc.MaxAmountAtomic().String(), DefaultMaxAmountAtomic)
+	if pc.MaxAmountAtomic().Cmp(DefaultMaxAmountAtomic) != 0 {
+		t.Fatalf("default cap = %s, want %s", pc.MaxAmountAtomic().String(), DefaultMaxAmountAtomic.String())
+	}
+	if pc.SessionBudgetAtomic().Cmp(big.NewInt(5_000_000)) != 0 {
+		t.Fatalf("default session budget = %s, want 5000000", pc.SessionBudgetAtomic().String())
 	}
 	if pc.SDKMaxAmountPerPayment() != "$1.00" {
 		t.Fatalf("default SDK cap = %q, want $1.00", pc.SDKMaxAmountPerPayment())
@@ -452,4 +457,380 @@ func TestSDKSpendControlsEnforcedDirectly(t *testing.T) {
 	if _, err := pc.x402Client.SelectPaymentRequirements(withinCap); err != nil {
 		t.Fatalf("expected SDK SpendControls to accept exact $2.50 cap, got: %v", err)
 	}
+}
+
+func TestAutomaticCapWarningAndHardCeiling(t *testing.T) {
+	ResetProcessSpendTracker()
+	t.Cleanup(ResetProcessSpendTracker)
+
+	cap10, err := ParseAutomaticCapUSDC("10.00")
+	if err != nil {
+		t.Fatalf("ParseAutomaticCapUSDC(10.00): %v", err)
+	}
+	if warn := AutomaticCapWarning(cap10); warn != "" {
+		t.Fatalf("expected no warning at $10.00, got %q", warn)
+	}
+
+	cap25, err := ParseAutomaticCapUSDC("25.00")
+	if err != nil {
+		t.Fatalf("ParseAutomaticCapUSDC(25.00): %v", err)
+	}
+	var stderrBuf bytes.Buffer
+	WarnAutomaticCapOnce(&stderrBuf, cap25)
+	WarnAutomaticCapOnce(&stderrBuf, cap25) // second call must be suppressed
+	lines := strings.Split(strings.TrimSpace(stderrBuf.String()), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "$25.00") || !strings.Contains(lines[0], "$10.00") {
+		t.Fatalf("expected single warning mentioning $25.00 and $10.00, got %q", stderrBuf.String())
+	}
+
+	if _, err := ParseAutomaticCapUSDC("100.00"); err != nil {
+		t.Fatalf("ParseAutomaticCapUSDC(100.00) should succeed: %v", err)
+	}
+	for _, over := range []string{"100.000001", "101", "500"} {
+		if _, err := ParseAutomaticCapUSDC(over); err == nil {
+			t.Errorf("ParseAutomaticCapUSDC(%q) expected hard-ceiling error, got nil", over)
+		}
+	}
+
+	// NewPaymentClientWithOptions enforces $100 hard ceiling unless AllowExceedHardCap is set.
+	cap250, _ := ParseUSDCAtomic("250.00")
+	if _, err := NewPaymentClientWithOptions(testWalletKey, PaymentOptions{MaxAmountAtomic: cap250}); err == nil {
+		t.Fatal("expected NewPaymentClientWithOptions to reject $250 automatic cap")
+	}
+	if _, err := NewPaymentClientWithOptions(testWalletKey, PaymentOptions{
+		MaxAmountAtomic:      cap250,
+		AllowExceedHardCap:   true,
+		DisableSessionBudget: true,
+	}); err != nil {
+		t.Fatalf("expected AllowExceedHardCap to permit explicit $250 cap: %v", err)
+	}
+}
+
+func TestSessionBudgetEnforcementAndProcessTracker(t *testing.T) {
+	ResetProcessSpendTracker()
+	t.Cleanup(ResetProcessSpendTracker)
+
+	if got := DefaultSessionBudget(DefaultMaxAmountAtomic); got.Cmp(big.NewInt(5_000_000)) != 0 {
+		t.Fatalf("DefaultSessionBudget($1) = %s, want 5000000", got)
+	}
+	if got := DefaultSessionBudget(big.NewInt(10_000_000)); got.Cmp(big.NewInt(50_000_000)) != 0 {
+		t.Fatalf("DefaultSessionBudget($10) = %s, want 50000000", got)
+	}
+	if _, err := ParseSessionBudgetUSDC("500.00"); err != nil {
+		t.Fatalf("ParseSessionBudgetUSDC(500.00): %v", err)
+	}
+	if _, err := ParseSessionBudgetUSDC("500.000001"); err == nil {
+		t.Fatal("ParseSessionBudgetUSDC(500.000001) expected error")
+	}
+
+	const reqURL = "https://apiv2.laevitas.ch/api/v1/futures/snapshot"
+	// Per-client default budget: $1.00 cap -> $5.00 budget (5x).
+	pc, err := NewPaymentClient(testWalletKey)
+	if err != nil {
+		t.Fatalf("NewPaymentClient: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		resp, body := makeChallengeResponse(t, map[string]any{
+			"x402Version": 2,
+			"resource":    map[string]any{"url": reqURL},
+			"accepts":     []any{baseMainnetOffer("1000000")},
+		}, true)
+		if _, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL); err != nil {
+			t.Fatalf("payment %d/5 failed unexpectedly: %v", i+1, err)
+		}
+	}
+	if pc.SpentAtomic().Cmp(big.NewInt(5_000_000)) != 0 {
+		t.Fatalf("SpentAtomic = %s, want 5000000", pc.SpentAtomic())
+	}
+
+	// 6th payment ($0.01) must be refused BEFORE signing due to exhausted budget.
+	resp6, body6 := makeChallengeResponse(t, map[string]any{
+		"x402Version": 2,
+		"resource":    map[string]any{"url": reqURL},
+		"accepts":     []any{baseMainnetOffer("10000")},
+	}, true)
+	_, err = pc.HandlePaymentRequiredForURL(resp6, body6, reqURL)
+	if err == nil {
+		t.Fatal("expected 6th payment to be refused by session budget")
+	}
+	var refused *PaymentRefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("expected *PaymentRefusedError, got %T: %v", err, err)
+	}
+	for _, sub := range []string{"$0.01", "$5.00", "already spent", "no payment was signed"} {
+		if !strings.Contains(err.Error(), sub) {
+			t.Errorf("budget refusal %q missing %q", err.Error(), sub)
+		}
+	}
+	if pc.SpentAtomic().Cmp(big.NewInt(5_000_000)) != 0 {
+		t.Fatalf("refused payment altered SpentAtomic to %s", pc.SpentAtomic())
+	}
+
+	// Process-wide budget shared across multiple PaymentClient instances.
+	budget := big.NewInt(1_500_000) // $1.50
+	pcA, err := NewPaymentClientWithOptions(testWalletKey, PaymentOptions{
+		MaxAmountAtomic:     big.NewInt(1_000_000),
+		SessionBudgetAtomic: budget,
+		UseProcessBudget:    true,
+	})
+	if err != nil {
+		t.Fatalf("pcA: %v", err)
+	}
+	pcB, err := NewPaymentClientWithOptions(testWalletKey, PaymentOptions{
+		MaxAmountAtomic:     big.NewInt(1_000_000),
+		SessionBudgetAtomic: budget,
+		UseProcessBudget:    true,
+	})
+	if err != nil {
+		t.Fatalf("pcB: %v", err)
+	}
+	rA, bA := makeChallengeResponse(t, map[string]any{
+		"x402Version": 2,
+		"resource":    map[string]any{"url": reqURL},
+		"accepts":     []any{baseMainnetOffer("1000000")},
+	}, true)
+	if _, err := pcA.HandlePaymentRequiredForURL(rA, bA, reqURL); err != nil {
+		t.Fatalf("pcA $1.00 payment failed: %v", err)
+	}
+	// Second client trying $0.60 exceeds shared $1.50 process budget ($1.00 + $0.60 > $1.50).
+	rB, bB := makeChallengeResponse(t, map[string]any{
+		"x402Version": 2,
+		"resource":    map[string]any{"url": reqURL},
+		"accepts":     []any{baseMainnetOffer("600000")},
+	}, true)
+	if _, err := pcB.HandlePaymentRequiredForURL(rB, bB, reqURL); err == nil {
+		t.Fatal("expected second PaymentClient to be blocked by shared process budget")
+	}
+}
+
+func TestMaxTimeoutSecondsEnforced(t *testing.T) {
+	const reqURL = "https://apiv2.laevitas.ch/api/v1/futures/snapshot"
+	pc, err := NewPaymentClient(testWalletKey)
+	if err != nil {
+		t.Fatalf("NewPaymentClient: %v", err)
+	}
+
+	// Exact boundary 600s succeeds and signed validBefore <= now + 605.
+	offer600 := baseMainnetOffer("100000")
+	offer600["maxTimeoutSeconds"] = 600
+	respOK, bodyOK := makeChallengeResponse(t, map[string]any{
+		"x402Version": 2,
+		"resource":    map[string]any{"url": reqURL},
+		"accepts":     []any{offer600},
+	}, true)
+	beforeSign := time.Now().Unix()
+	headers, err := pc.HandlePaymentRequiredForURL(respOK, bodyOK, reqURL)
+	if err != nil {
+		t.Fatalf("expected maxTimeoutSeconds=600 to succeed, got: %v", err)
+	}
+	rawSig, _ := base64.StdEncoding.DecodeString(headers["PAYMENT-SIGNATURE"])
+	var signed struct {
+		Payload struct {
+			Authorization struct {
+				ValidBefore string `json:"validBefore"`
+			} `json:"authorization"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(rawSig, &signed); err != nil {
+		t.Fatalf("unmarshal signed payload: %v", err)
+	}
+	vb, ok := new(big.Int).SetString(signed.Payload.Authorization.ValidBefore, 10)
+	if !ok || vb.Int64() > beforeSign+MaxPaymentTimeoutSeconds+10 {
+		t.Fatalf("signed validBefore %q exceeds 600s cap (signedAt=%d)", signed.Payload.Authorization.ValidBefore, beforeSign)
+	}
+
+	// Hostile/invalid maxTimeoutSeconds values must all be refused.
+	badTimeouts := []struct {
+		name  string
+		value any
+		omit  bool
+	}{
+		{"601 seconds", 601, false},
+		{"86400 seconds (24h)", 86400, false},
+		{"zero", 0, false},
+		{"negative", -60, false},
+		{"non-integer float", 60.5, false},
+		{"string value", "60", false},
+		{"missing field", nil, true},
+	}
+	for _, tc := range badTimeouts {
+		t.Run(tc.name, func(t *testing.T) {
+			offer := baseMainnetOffer("100000")
+			if tc.omit {
+				delete(offer, "maxTimeoutSeconds")
+			} else {
+				offer["maxTimeoutSeconds"] = tc.value
+			}
+			resp, body := makeChallengeResponse(t, map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": reqURL},
+				"accepts":     []any{offer},
+			}, true)
+			if _, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL); err == nil {
+				t.Fatalf("timeout %s: expected refusal, got signed headers", tc.name)
+			} else if !strings.Contains(err.Error(), "maxTimeoutSeconds") || !strings.Contains(err.Error(), "no payment was signed") {
+				t.Errorf("timeout %s: unexpected error %q", tc.name, err.Error())
+			}
+		})
+	}
+
+	// Direct post-signing window sanity check catches excessive validBefore.
+	now := time.Now().Unix()
+	if err := verifySignedAuthorizationWindow(map[string]interface{}{
+		"authorization": map[string]interface{}{
+			"validAfter":  "0",
+			"validBefore": big.NewInt(now + 3600).String(),
+		},
+	}, now); err == nil {
+		t.Fatal("expected verifySignedAuthorizationWindow to reject 3600s validBefore")
+	}
+}
+
+func TestHandlePaymentRequiredForURL_FiveEdgeCases(t *testing.T) {
+	const reqURL = "https://apiv2.laevitas.ch/api/v1/futures/snapshot"
+	pc, err := NewPaymentClient(testWalletKey)
+	if err != nil {
+		t.Fatalf("NewPaymentClient: %v", err)
+	}
+
+	// 1. Amount sent as a JSON number (not string).
+	t.Run("amount as JSON number refused", func(t *testing.T) {
+		offer := baseMainnetOffer("100000")
+		offer["amount"] = 100000
+		resp, body := makeChallengeResponse(t, map[string]any{
+			"x402Version": 2,
+			"resource":    map[string]any{"url": reqURL},
+			"accepts":     []any{offer},
+		}, true)
+		if _, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL); err == nil {
+			t.Fatal("expected JSON number amount to be refused")
+		} else if !strings.Contains(err.Error(), "no payment was signed") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	// 2. Scientific notation amount.
+	for _, sci := range []string{"1e5", "1e+2", "1E5"} {
+		t.Run("scientific notation "+sci+" refused", func(t *testing.T) {
+			offer := baseMainnetOffer(sci)
+			resp, body := makeChallengeResponse(t, map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": reqURL},
+				"accepts":     []any{offer},
+			}, true)
+			if _, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL); err == nil {
+				t.Fatalf("expected scientific notation %q to be refused", sci)
+			}
+		})
+	}
+
+	// 3. Negative amount.
+	t.Run("negative amount refused", func(t *testing.T) {
+		offer := baseMainnetOffer("-100")
+		resp, body := makeChallengeResponse(t, map[string]any{
+			"x402Version": 2,
+			"resource":    map[string]any{"url": reqURL},
+			"accepts":     []any{offer},
+		}, true)
+		if _, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL); err == nil {
+			t.Fatal("expected negative amount to be refused")
+		}
+	})
+
+	// 4a. Over-cap offer listed BEFORE a valid in-cap offer selects and signs ONLY the valid $0.05 offer.
+	t.Run("over-cap offer before valid offer selects valid offer", func(t *testing.T) {
+		resp, body := makeChallengeResponse(t, map[string]any{
+			"x402Version": 2,
+			"resource":    map[string]any{"url": reqURL},
+			"accepts": []any{
+				baseMainnetOffer("50000000"), // $50.00 (over cap)
+				baseMainnetOffer("50000"),    // $0.05 (valid)
+			},
+		}, true)
+		headers, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL)
+		if err != nil {
+			t.Fatalf("expected valid second offer to be selected, got: %v", err)
+		}
+		decoded, _ := base64.StdEncoding.DecodeString(headers["PAYMENT-SIGNATURE"])
+		var payload struct {
+			Accepted struct {
+				Amount string `json:"amount"`
+			} `json:"accepted"`
+		}
+		if err := json.Unmarshal(decoded, &payload); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		if payload.Accepted.Amount != "50000" {
+			t.Fatalf("signed amount = %q, want 50000", payload.Accepted.Amount)
+		}
+	})
+
+	// 4b. Over-cap offer followed only by foreign chain refuses with over-cap amount.
+	t.Run("over-cap offer with foreign fallback refuses with over-cap error", func(t *testing.T) {
+		resp, body := makeChallengeResponse(t, map[string]any{
+			"x402Version": 2,
+			"resource":    map[string]any{"url": reqURL},
+			"accepts": []any{
+				baseMainnetOffer("50000000"),
+				map[string]any{
+					"scheme":            "exact",
+					"network":           "eip155:1",
+					"asset":             "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+					"amount":            "50000",
+					"payTo":             testPayTo,
+					"maxTimeoutSeconds": 60,
+				},
+			},
+		}, true)
+		_, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL)
+		if err == nil {
+			t.Fatal("expected over-cap refusal")
+		}
+		if !strings.Contains(err.Error(), "$50.00") || !strings.Contains(err.Error(), "no payment was signed") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	// 5. permit2 extra variants must be refused cleanly (EIP-3009 only).
+	t.Run("permit2 assetTransferMethod refused", func(t *testing.T) {
+		offer := baseMainnetOffer("100000")
+		offer["extra"] = map[string]any{
+			"name":                "USD Coin",
+			"version":             "2",
+			"assetTransferMethod": "permit2",
+		}
+		resp, body := makeChallengeResponse(t, map[string]any{
+			"x402Version": 2,
+			"resource":    map[string]any{"url": reqURL},
+			"accepts":     []any{offer},
+		}, true)
+		_, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL)
+		if err == nil {
+			t.Fatal("expected permit2 assetTransferMethod to be refused")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "permit2") || !strings.Contains(err.Error(), "no payment was signed") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("permit2 key in extra refused", func(t *testing.T) {
+		offer := baseMainnetOffer("100000")
+		offer["extra"] = map[string]any{
+			"name":    "USD Coin",
+			"version": "2",
+			"permit2": map[string]any{"spender": testPayTo},
+		}
+		resp, body := makeChallengeResponse(t, map[string]any{
+			"x402Version": 2,
+			"resource":    map[string]any{"url": reqURL},
+			"accepts":     []any{offer},
+		}, true)
+		_, err := pc.HandlePaymentRequiredForURL(resp, body, reqURL)
+		if err == nil {
+			t.Fatal("expected permit2 key in extra to be refused")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "permit2") || !strings.Contains(err.Error(), "no payment was signed") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
 }

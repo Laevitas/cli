@@ -279,6 +279,19 @@ func TestPayPassesMaxUSDCToSDKSpendControls(t *testing.T) {
 	if result["state"] != "settled" || payCalls != 2 {
 		t.Fatalf("unexpected Pay() result=%v payCalls=%d", result, payCalls)
 	}
+
+	// Explicit agent pay --max-usdc is NOT capped at the $100 automatic 402 hard ceiling.
+	cap250, err := usdcAtomic("250.00")
+	if err != nil {
+		t.Fatalf("usdcAtomic(250.00): %v", err)
+	}
+	largePayer, err := newAgentPaymentClient(testPrivateKey, x402.NetworkBaseMainnet, cap250)
+	if err != nil {
+		t.Fatalf("agent pay must permit explicit --max-usdc > $100 automatic ceiling: %v", err)
+	}
+	if largePayer.SDKMaxAmountPerPayment() != "$250.00" || largePayer.SessionBudgetAtomic() != nil {
+		t.Fatalf("unexpected largePayer cap=%q budget=%v", largePayer.SDKMaxAmountPerPayment(), largePayer.SessionBudgetAtomic())
+	}
 }
 
 func TestClaimRequiresWalletSessionAndNeverAcceptsAnAddressOrPayment(t *testing.T) {

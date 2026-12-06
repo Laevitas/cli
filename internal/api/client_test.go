@@ -35,11 +35,14 @@ func (rt *rewriteOriginTransport) RoundTrip(req *http.Request) (*http.Response, 
 
 func newTestClientForOrigin(t *testing.T, server *httptest.Server, cfg *config.Config) *Client {
 	t.Helper()
+	x402.ResetProcessSpendTracker()
+	t.Cleanup(x402.ResetProcessSpendTracker)
 	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
 	t.Setenv("LAEVITAS_API_KEY", "")
 	t.Setenv("LAEVITAS_AUTH", "")
 	t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
 	t.Setenv("LAEVITAS_X402_MAX_USDC", "")
+	t.Setenv("LAEVITAS_X402_MAX_SESSION_USDC", "")
 
 	targetURL, err := url.Parse(server.URL)
 	if err != nil {
@@ -436,6 +439,151 @@ func TestAutomatic402CustomCapAndValidSigning(t *testing.T) {
 		}
 		if requests != 2 || string(body) != `{"data":["ok"]}` {
 			t.Fatalf("requests=%d body=%q", requests, string(body))
+		}
+	})
+}
+
+func TestAutomatic402HardCeilingAndPerProcessBudget(t *testing.T) {
+	const prodOrigin = "https://apiv2.laevitas.ch"
+	const path = "/api/v1/futures/snapshot"
+
+	t.Run("automatic cap above $100 hard ceiling fails closed without signing", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			write402Challenge(t, w, map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": prodOrigin + path},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseMainnet,
+					"asset":             x402.USDCBaseMainnet,
+					"amount":            "100000",
+					"payTo":             testX402PayTo,
+					"maxTimeoutSeconds": 60,
+				}},
+			})
+		}))
+		defer server.Close()
+
+		c := newTestClientForOrigin(t, server, &config.Config{
+			BaseURL:     prodOrigin,
+			WalletKey:   testX402WalletKey,
+			X402MaxUSDC: "100.01",
+			Auth:        config.AuthTypeX402,
+		})
+		_, err := c.Get(path, nil)
+		if err == nil || requests != 1 {
+			t.Fatalf("expected hard-ceiling refusal with 1 request, got err=%v requests=%d", err, requests)
+		}
+		if !strings.Contains(err.Error(), "invalid x402_max_usdc") || !strings.Contains(err.Error(), "$100.00") || !strings.Contains(err.Error(), "no payment was signed") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("session budget above $500 hard ceiling fails closed without signing", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			write402Challenge(t, w, map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": prodOrigin + path},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseMainnet,
+					"asset":             x402.USDCBaseMainnet,
+					"amount":            "100000",
+					"payTo":             testX402PayTo,
+					"maxTimeoutSeconds": 60,
+				}},
+			})
+		}))
+		defer server.Close()
+
+		c := newTestClientForOrigin(t, server, &config.Config{
+			BaseURL:            prodOrigin,
+			WalletKey:          testX402WalletKey,
+			X402MaxSessionUSDC: "500.01",
+			Auth:               config.AuthTypeX402,
+		})
+		_, err := c.Get(path, nil)
+		if err == nil || requests != 1 {
+			t.Fatalf("expected budget hard-ceiling refusal with 1 request, got err=%v requests=%d", err, requests)
+		}
+		if !strings.Contains(err.Error(), "invalid x402_max_session_usdc") || !strings.Contains(err.Error(), "$500.00") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("per-process budget persists across multiple api.Client instances and env loads cleanly", func(t *testing.T) {
+		x402.ResetProcessSpendTracker()
+		t.Cleanup(x402.ResetProcessSpendTracker)
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_X402_MAX_SESSION_USDC", "1.00")
+		loaded, err := config.Load()
+		if err != nil || loaded.X402MaxSessionUSDC != "1.00" {
+			t.Fatalf("config.Load X402MaxSessionUSDC = %q, err = %v", loaded.X402MaxSessionUSDC, err)
+		}
+
+		quoteAmount := "600000" // $0.60
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			if r.Header.Get("PAYMENT-SIGNATURE") != "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			write402Challenge(t, w, map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": prodOrigin + path},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseMainnet,
+					"asset":             x402.USDCBaseMainnet,
+					"amount":            quoteAmount,
+					"payTo":             testX402PayTo,
+					"maxTimeoutSeconds": 60,
+					"extra":             map[string]any{"name": "USD Coin", "version": "2"},
+				}},
+			})
+		}))
+		defer server.Close()
+
+		targetURL, _ := url.Parse(server.URL)
+		makeClient := func() *Client {
+			c := NewClient(&config.Config{
+				BaseURL:            prodOrigin,
+				WalletKey:          testX402WalletKey,
+				X402MaxUSDC:        "1.00",
+				X402MaxSessionUSDC: "1.00",
+				Auth:               config.AuthTypeX402,
+			})
+			c.httpClient.Transport = &rewriteOriginTransport{target: targetURL, base: server.Client().Transport}
+			return c
+		}
+
+		// Client 1 pays $0.60 -> succeeds (2 HTTP requests).
+		c1 := makeClient()
+		if _, err := c1.Get(path, nil); err != nil {
+			t.Fatalf("c1 $0.60 payment failed: %v", err)
+		}
+		if requests != 2 {
+			t.Fatalf("after c1: requests = %d, want 2", requests)
+		}
+
+		// Brand new Client 2 in the same process tries $0.50 -> $0.60 + $0.50 > $1.00 budget -> refused without retry!
+		quoteAmount = "500000"
+		c2 := makeClient()
+		_, err = c2.Get(path, nil)
+		if err == nil {
+			t.Fatal("expected c2 $0.50 payment to be refused by shared $1.00 process budget")
+		}
+		if requests != 3 {
+			t.Fatalf("after c2 refusal: requests = %d, want 3 (zero retry)", requests)
+		}
+		if !strings.Contains(err.Error(), "$0.50") || !strings.Contains(err.Error(), "$0.60") || !strings.Contains(err.Error(), "$1.00") || !strings.Contains(err.Error(), "no payment was signed") {
+			t.Errorf("unexpected budget refusal message: %v", err)
 		}
 	})
 }

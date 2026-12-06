@@ -145,13 +145,13 @@ var savedNameCommands = map[string]bool{
 
 // configSetKeys are valid keys for "config set <key>".
 var configSetKeys = []string{
-	"api_key", "exchange", "output", "base_url", "wallet_key", "x402_max_usdc", "auth",
+	"api_key", "exchange", "output", "base_url", "wallet_key", "x402_max_usdc", "x402_max_session_usdc", "auth",
 }
 
 // configUnsetKeys are valid keys for "config unset <key>". Mirrors
 // configSetKeys — anything settable is also unsettable.
 var configUnsetKeys = []string{
-	"api_key", "wallet_key", "x402_max_usdc", "exchange", "output", "base_url", "auth",
+	"api_key", "wallet_key", "x402_max_usdc", "x402_max_session_usdc", "exchange", "output", "base_url", "auth",
 }
 
 // configValueOptions maps config keys to their valid values for "config set <key> <value>".
