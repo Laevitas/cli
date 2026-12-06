@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 
 	"github.com/laevitas/cli/cmd/agent"
-	configcmd "github.com/laevitas/cli/cmd/config"
-	"github.com/laevitas/cli/cmd/update"
-	"github.com/laevitas/cli/cmd/wallet"
 	"github.com/laevitas/cli/internal/agentclient"
 	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/config"
@@ -20,7 +17,7 @@ import (
 func runInteractive() error { return rootCmd.Help() }
 func registerPlatformCommands() {
 	rootCmd.Long = "Laevitas CLI in your browser. Market-data commands use the same Go implementation as the installed CLI.\nSign in with your Laevitas account using login (whoami, ask, logout), or connect your browser wallet with agent login.\nCredentials stay in this tab (memory / sessionStorage — never localStorage). No private key, server shell or automatic payment is used.\nStreaming, TUI dashboards, stdio MCP, local files and payments are available in the installed CLI: https://cli.laevitas.ch"
-	rootCmd.RemoveCommand(configcmd.Cmd, wallet.Cmd, update.Cmd, doctorCmd)
+	rootCmd.RemoveCommand(doctorCmd)
 	agent.Cmd.Long = "Connect your Base or Solana browser wallet with agent login. Catalog and sample are free.\nUse existing credits for REST data, inspect balance and usage, or claim starter credits if eligible.\nAPI keys require Agent Enterprise. Quotes do not pay; complete purchases with the installed CLI."
 	agent.Cmd.Example = "  laevitas agent sample\n  laevitas agent login\n  laevitas agent claim\n  laevitas agent balance"
 	for _, command := range agent.Cmd.Commands() {

@@ -12,15 +12,12 @@ import (
 	"github.com/laevitas/cli/cmd/agent"
 	"github.com/laevitas/cli/cmd/analytics"
 	"github.com/laevitas/cli/cmd/ask"
-	"github.com/laevitas/cli/cmd/config"
 	"github.com/laevitas/cli/cmd/futures"
 	"github.com/laevitas/cli/cmd/instruments"
 	"github.com/laevitas/cli/cmd/options"
 	"github.com/laevitas/cli/cmd/perps"
 	"github.com/laevitas/cli/cmd/predictions"
 	"github.com/laevitas/cli/cmd/spot"
-	"github.com/laevitas/cli/cmd/update"
-	"github.com/laevitas/cli/cmd/wallet"
 	"github.com/laevitas/cli/internal/cmdutil"
 	internalConfig "github.com/laevitas/cli/internal/config"
 	"github.com/laevitas/cli/internal/output"
@@ -230,7 +227,6 @@ Twitter:    https://twitter.com/laevitas1` + reset + `
 	rootCmd.PersistentFlags().BoolVar(&wide, "wide", false, "Disable column truncation (show all data)")
 	rootCmd.PersistentFlags().IntVar(&widthOverride, "width", 0, "Override terminal width for table formatting")
 
-	rootCmd.AddCommand(config.Cmd)
 	rootCmd.AddCommand(futures.Cmd)
 	rootCmd.AddCommand(perps.Cmd)
 	rootCmd.AddCommand(options.Cmd)
@@ -238,9 +234,7 @@ Twitter:    https://twitter.com/laevitas1` + reset + `
 	rootCmd.AddCommand(predictions.Cmd)
 	rootCmd.AddCommand(instruments.Cmd)
 	rootCmd.AddCommand(analytics.Cmd)
-	rootCmd.AddCommand(wallet.Cmd)
 	rootCmd.AddCommand(versionCmd)
-	rootCmd.AddCommand(update.Cmd)
 	registerPlatformCommands()
 
 	// Replace {{FUT}}/{{OPT_C}}/{{OPT_P}}/{{MAT}} tokens in help text with

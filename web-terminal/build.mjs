@@ -22,7 +22,18 @@ const runtime = await readFile(path.join(goroot, 'lib/wasm/wasm_exec.js'), 'utf8
 const worker = await readFile(path.join(directory, 'src/worker.js'), 'utf8');
 await writeFile(path.join(dist, 'worker.js'), runtime + '\n' + worker.replace("import './wasm_exec.js';", ''));
 execFileSync('go', ['build', '-buildvcs=false', '-trimpath', '-ldflags', `-s -w -X github.com/laevitas/cli/internal/version.Version=${version} -X github.com/laevitas/cli/internal/version.CommitSHA=${commit} -X github.com/laevitas/cli/internal/version.BuildDate=${new Date().toISOString()}`, '-o', path.join(dist, 'laevitas.wasm'), '.'], { cwd: root, env: { ...process.env, GOOS: 'js', GOARCH: 'wasm', CGO_ENABLED: '0' }, stdio: 'inherit' });
+const maxWasmBytes = 24 * 1024 * 1024; // 24 MiB safety margin below Cloudflare Pages' 25 MiB limit
 const sha256 = {};
-for (const file of ['laevitas.wasm', 'worker.js']) sha256[file] = createHash('sha256').update(await readFile(path.join(dist, file))).digest('hex');
+let wasmSize = 0;
+for (const file of ['laevitas.wasm', 'worker.js']) {
+  const bytes = await readFile(path.join(dist, file));
+  if (file === 'laevitas.wasm') wasmSize = bytes.byteLength;
+  sha256[file] = createHash('sha256').update(bytes).digest('hex');
+}
+const wasmMiB = (wasmSize / (1024 * 1024)).toFixed(2);
+console.log(`laevitas.wasm size: ${wasmSize} bytes (${wasmMiB} MiB; limit 24.00 MiB)`);
+if (wasmSize > maxWasmBytes) {
+  throw new Error(`laevitas.wasm is ${wasmSize} bytes (${wasmMiB} MiB), exceeding the 24 MiB (${maxWasmBytes} bytes) size gate.`);
+}
 await writeFile(path.join(dist, 'build.json'), JSON.stringify({ version, commit, sha256 }) + '\n');
 console.log(`Browser CLI ${version} (${commit}) built.`);
