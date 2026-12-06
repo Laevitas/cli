@@ -36,13 +36,14 @@ type Config struct {
 	BaseURL            string `json:"base_url,omitempty"`
 	Exchange           string `json:"exchange,omitempty"`
 	Output             string `json:"output,omitempty"`
-	WalletKey          string `json:"wallet_key,omitempty"`    // EVM private key for x402 payments
-	X402MaxUSDC        string `json:"x402_max_usdc,omitempty"` // Max USDC per automatic x402 payment (default "1.00")
-	Auth               string `json:"auth,omitempty"`          // "auto", "api-key", "oauth", "credits", or "x402"
-	InternalToken      string `json:"-"`                       // In-cluster token (env-only, never serialized)
-	APIKeyFromEnv      bool   `json:"-"`                       // True when APIKey came from LAEVITAS_API_KEY
-	AuthFromEnv        bool   `json:"-"`                       // True when Auth came from LAEVITAS_AUTH
-	BaseURLFromEnv     bool   `json:"-"`                       // True when BaseURL came from LAEVITAS_BASE_URL / LAEVITAS_API_BASE_URL
+	WalletKey          string `json:"wallet_key,omitempty"`            // EVM private key for x402 payments
+	X402MaxUSDC        string `json:"x402_max_usdc,omitempty"`         // Max USDC per automatic x402 payment (default "1.00", hard max "100.00")
+	X402MaxSessionUSDC string `json:"x402_max_session_usdc,omitempty"` // Max cumulative USDC per CLI process for automatic x402 payments (default 5x cap, hard max "500.00")
+	Auth               string `json:"auth,omitempty"`                  // "auto", "api-key", "oauth", "credits", or "x402"
+	InternalToken      string `json:"-"`                               // In-cluster token (env-only, never serialized)
+	APIKeyFromEnv      bool   `json:"-"`                               // True when APIKey came from LAEVITAS_API_KEY
+	AuthFromEnv        bool   `json:"-"`                               // True when Auth came from LAEVITAS_AUTH
+	BaseURLFromEnv     bool   `json:"-"`                               // True when BaseURL came from LAEVITAS_BASE_URL / LAEVITAS_API_BASE_URL
 	BrowserWallet      string `json:"-"`
 	BrowserCreditToken string `json:"-"`
 }
@@ -128,6 +129,9 @@ func Load() (*Config, error) {
 	}
 	if v := os.Getenv("LAEVITAS_X402_MAX_USDC"); v != "" {
 		cfg.X402MaxUSDC = v
+	}
+	if v := os.Getenv("LAEVITAS_X402_MAX_SESSION_USDC"); v != "" {
+		cfg.X402MaxSessionUSDC = v
 	}
 	if v := os.Getenv("LAEVITAS_AUTH"); v != "" {
 		cfg.Auth = v

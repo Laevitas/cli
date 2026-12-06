@@ -164,11 +164,16 @@ var showCmd = &cobra.Command{
 				fmt.Printf("x402 Token: (none)\n")
 			}
 		}
-		if cfg.WalletKey != "" || cfg.X402MaxUSDC != "" {
+		if cfg.WalletKey != "" || cfg.X402MaxUSDC != "" || cfg.X402MaxSessionUSDC != "" {
 			if cfg.X402MaxUSDC != "" {
 				fmt.Printf("x402 Max:   $%s USDC\n", cfg.X402MaxUSDC)
 			} else {
 				fmt.Printf("x402 Max:   $%s USDC (default)\n", x402.DefaultMaxUSDC)
+			}
+			if cfg.X402MaxSessionUSDC != "" {
+				fmt.Printf("x402 Budget:$%s USDC\n", cfg.X402MaxSessionUSDC)
+			} else {
+				fmt.Printf("x402 Budget:%dx per-payment cap (default)\n", x402.DefaultSessionBudgetMultiplier)
 			}
 		}
 
@@ -178,7 +183,7 @@ var showCmd = &cobra.Command{
 
 var setCmd = &cobra.Command{
 	Use:   "set <key> <value>",
-	Short: "Set a config value (api_key, exchange, output, base_url, wallet_key, x402_max_usdc, auth)",
+	Short: "Set a config value (api_key, exchange, output, base_url, wallet_key, x402_max_usdc, x402_max_session_usdc, auth)",
 	Args:  cmdutil.NamedArgs("key", "value"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := internalConfig.Load()
@@ -200,10 +205,19 @@ var setCmd = &cobra.Command{
 		case "wallet_key", "walletkey", "wallet":
 			cfg.WalletKey = value
 		case "x402_max_usdc", "x402-max-usdc":
-			if _, err := x402.ParseUSDCAtomic(value); err != nil {
+			capAtomic, err := x402.ParseAutomaticCapUSDC(value)
+			if err != nil {
 				return fmt.Errorf("invalid x402_max_usdc %q: %w", value, err)
 			}
+			if warn := x402.AutomaticCapWarning(capAtomic); warn != "" {
+				fmt.Fprintln(os.Stderr, warn)
+			}
 			cfg.X402MaxUSDC = value
+		case "x402_max_session_usdc", "x402-max-session-usdc":
+			if _, err := x402.ParseSessionBudgetUSDC(value); err != nil {
+				return fmt.Errorf("invalid x402_max_session_usdc %q: %w", value, err)
+			}
+			cfg.X402MaxSessionUSDC = value
 		case "auth", "auth_type":
 			switch strings.ToLower(value) {
 			case "auto", "api-key", "apikey", "oauth", "credits", "x402", "wallet":
@@ -218,7 +232,7 @@ var setCmd = &cobra.Command{
 				return fmt.Errorf("invalid auth type: %s (valid: auto, api-key, oauth, credits, x402)", value)
 			}
 		default:
-			return fmt.Errorf("unknown config key: %s (valid: api_key, exchange, output, base_url, wallet_key, x402_max_usdc, auth)", key)
+			return fmt.Errorf("unknown config key: %s (valid: api_key, exchange, output, base_url, wallet_key, x402_max_usdc, x402_max_session_usdc, auth)", key)
 		}
 
 		if err := internalConfig.Save(cfg); err != nil {
@@ -227,7 +241,7 @@ var setCmd = &cobra.Command{
 
 		// Reset shared client when auth-related config changes in REPL mode
 		switch strings.ToLower(key) {
-		case "api_key", "apikey", "key", "wallet_key", "walletkey", "wallet", "x402_max_usdc", "x402-max-usdc", "auth", "auth_type":
+		case "api_key", "apikey", "key", "wallet_key", "walletkey", "wallet", "x402_max_usdc", "x402-max-usdc", "x402_max_session_usdc", "x402-max-session-usdc", "auth", "auth_type":
 			if cmdutil.SharedClient != nil {
 				cmdutil.SharedClient = nil
 			}
@@ -246,7 +260,7 @@ var setCmd = &cobra.Command{
 
 var unsetCmd = &cobra.Command{
 	Use:   "unset <key>",
-	Short: "Clear a config value (api_key, wallet_key, x402_max_usdc, exchange, output, base_url, auth)",
+	Short: "Clear a config value (api_key, wallet_key, x402_max_usdc, x402_max_session_usdc, exchange, output, base_url, auth)",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := internalConfig.Load()
@@ -268,6 +282,8 @@ var unsetCmd = &cobra.Command{
 			internalConfig.ClearCreditToken()
 		case "x402_max_usdc", "x402-max-usdc":
 			cfg.X402MaxUSDC = ""
+		case "x402_max_session_usdc", "x402-max-session-usdc":
+			cfg.X402MaxSessionUSDC = ""
 		case "exchange":
 			cfg.Exchange = ""
 		case "output":
@@ -277,7 +293,7 @@ var unsetCmd = &cobra.Command{
 		case "auth", "auth_type":
 			cfg.Auth = ""
 		default:
-			return fmt.Errorf("unknown config key: %s (valid: api_key, wallet_key, x402_max_usdc, exchange, output, base_url, auth)", key)
+			return fmt.Errorf("unknown config key: %s (valid: api_key, wallet_key, x402_max_usdc, x402_max_session_usdc, exchange, output, base_url, auth)", key)
 		}
 
 		if err := internalConfig.Save(cfg); err != nil {

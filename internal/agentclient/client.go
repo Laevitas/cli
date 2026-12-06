@@ -457,9 +457,11 @@ func (c *Client) Pay(ctx context.Context, id, maxUSDC string) (map[string]any, e
 
 func newAgentPaymentClient(walletKey, network string, cap *big.Int) (*x402.PaymentClient, error) {
 	return x402.NewPaymentClientWithOptions(walletKey, x402.PaymentOptions{
-		MaxAmountAtomic: cap,
-		AllowedNetworks: []string{network},
-		AllowTestnet:    network == x402.NetworkBaseSepolia,
+		MaxAmountAtomic:      cap,
+		AllowExceedHardCap:   true,
+		DisableSessionBudget: true,
+		AllowedNetworks:      []string{network},
+		AllowTestnet:         network == x402.NetworkBaseSepolia,
 	})
 }
 func checkedPayment(body []byte, header string, q checkout, network string, cap *big.Int) ([]byte, error) {
