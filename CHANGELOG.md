@@ -9,6 +9,8 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-12-06
+
 ### Security
 
 - **Upgraded x402 Go SDK to `github.com/x402-foundation/x402/go/v2 v2.33.0`** (migrated from `github.com/coinbase/x402/go`), resolving Dependabot alert #9 (`GHSA-qr2g-p6q7-w82m`, high severity) and bringing patched transitive dependencies (`github.com/gorilla/websocket v1.5.3`, `go.opentelemetry.io/otel/* v1.47.0`).
