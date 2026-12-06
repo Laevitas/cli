@@ -38,6 +38,7 @@ var (
 	// some exchange so they fall back to the default unconditionally.
 	ExchangeExplicit bool
 	BaseURL          string
+	X402MaxUSDC      string
 	VerifiedOnly     bool
 	// VerifiedOnlyExplicit is true when the caller explicitly passed
 	// --verified-only on the command line (including --verified-only=false).
@@ -95,6 +96,9 @@ func LoadConfig() (*config.Config, error) {
 	}
 	if BaseURL != "" {
 		cfg.BaseURL = BaseURL
+	}
+	if X402MaxUSDC != "" {
+		cfg.X402MaxUSDC = X402MaxUSDC
 	}
 	return cfg, nil
 }

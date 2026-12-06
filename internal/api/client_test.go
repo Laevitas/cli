@@ -1,0 +1,441 @@
+package api
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/x402"
+)
+
+const testX402WalletKey = "0000000000000000000000000000000000000000000000000000000000000001"
+const testX402PayTo = "0x0000000000000000000000000000000000000002"
+
+// rewriteOriginTransport redirects requests targeting an arbitrary logical origin
+// (e.g. https://apiv2.laevitas.ch or https://apiv2.devitas.ch) to a local httptest.Server
+// while preserving the client's real c.baseURL for testnet-gating and resource.url checks.
+type rewriteOriginTransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (rt *rewriteOriginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = rt.target.Scheme
+	clone.URL.Host = rt.target.Host
+	clone.Host = rt.target.Host
+	return rt.base.RoundTrip(clone)
+}
+
+func newTestClientForOrigin(t *testing.T, server *httptest.Server, cfg *config.Config) *Client {
+	t.Helper()
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	t.Setenv("LAEVITAS_API_KEY", "")
+	t.Setenv("LAEVITAS_AUTH", "")
+	t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+	t.Setenv("LAEVITAS_X402_MAX_USDC", "")
+
+	targetURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	c := NewClient(cfg)
+	c.httpClient.Transport = &rewriteOriginTransport{
+		target: targetURL,
+		base:   server.Client().Transport,
+	}
+	return c
+}
+
+func write402Challenge(t *testing.T, w http.ResponseWriter, challenge map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(challenge)
+	if err != nil {
+		t.Fatalf("marshal 402 challenge: %v", err)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Payment-Required", base64.StdEncoding.EncodeToString(raw))
+	w.WriteHeader(http.StatusPaymentRequired)
+	_, _ = w.Write([]byte(`{"error":"payment_required"}`))
+}
+
+func TestIsDevOrLocalBaseURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"https://apiv2.laevitas.ch", false},
+		{"https://apiv2.laevitas.ch:443", false},
+		{"https://apiv2.devitas.ch", true},
+		{"https://apiv2.devitas.ch:443", true},
+		{"http://apiv2.devitas.ch", false},
+		{"https://apiv2.devitas.ch.evil.com", false},
+		{"http://localhost:8080", true},
+		{"http://127.0.0.1:18080", true},
+		{"https://evil.example", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isDevOrLocalBaseURL(tc.raw); got != tc.want {
+			t.Errorf("isDevOrLocalBaseURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestAutomatic402HostileChallengesRefusedWithoutRetry(t *testing.T) {
+	const prodOrigin = "https://apiv2.laevitas.ch"
+	const path = "/api/v1/futures/snapshot"
+	const fullURL = prodOrigin + path
+
+	tests := []struct {
+		name         string
+		challenge    map[string]any
+		wantContains []string
+	}{
+		{
+			name: "huge amount above default $1.00 cap",
+			challenge: map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": fullURL},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseMainnet,
+					"asset":             x402.USDCBaseMainnet,
+					"amount":            "50000000",
+					"payTo":             testX402PayTo,
+					"maxTimeoutSeconds": 60,
+				}},
+			},
+			wantContains: []string{"$50.00", "50000000", "$1.00", "no payment was signed"},
+		},
+		{
+			name: "wrong non-USDC ERC-20 asset on Base",
+			challenge: map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": fullURL},
+				"accepts": []any{map[string]any{
+					"scheme":  "exact",
+					"network": x402.NetworkBaseMainnet,
+					"asset":   "0x2222222222222222222222222222222222222222",
+					"amount":  "250000",
+					"payTo":   testX402PayTo,
+				}},
+			},
+			wantContains: []string{"$0.25", "250000", "no payment was signed"},
+		},
+		{
+			name: "foreign chain Ethereum mainnet eip155:1",
+			challenge: map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": fullURL},
+				"accepts": []any{map[string]any{
+					"scheme":  "exact",
+					"network": "eip155:1",
+					"asset":   "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+					"amount":  "100000",
+					"payTo":   testX402PayTo,
+				}},
+			},
+			wantContains: []string{"eip155:1", "$0.10", "no payment was signed"},
+		},
+		{
+			name: "foreign chain Arbitrum eip155:42161",
+			challenge: map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": fullURL},
+				"accepts": []any{map[string]any{
+					"scheme":  "exact",
+					"network": "eip155:42161",
+					"asset":   "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+					"amount":  "150000",
+					"payTo":   testX402PayTo,
+				}},
+			},
+			wantContains: []string{"eip155:42161", "$0.15", "no payment was signed"},
+		},
+		{
+			name: "Base Sepolia testnet refused on production origin",
+			challenge: map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": fullURL},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseSepolia,
+					"asset":             x402.USDCBaseSepolia,
+					"amount":            "100000",
+					"payTo":             testX402PayTo,
+					"maxTimeoutSeconds": 60,
+				}},
+			},
+			wantContains: []string{x402.NetworkBaseSepolia, "$0.10", "no payment was signed"},
+		},
+		{
+			name: "mismatched resource.url",
+			challenge: map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": "https://attacker.example/api/v1/futures/snapshot"},
+				"accepts": []any{map[string]any{
+					"scheme":  "exact",
+					"network": x402.NetworkBaseMainnet,
+					"asset":   x402.USDCBaseMainnet,
+					"amount":  "100000",
+					"payTo":   testX402PayTo,
+				}},
+			},
+			wantContains: []string{"resource.url", "$0.10", "no payment was signed"},
+		},
+		{
+			name: "unsupported x402Version 1",
+			challenge: map[string]any{
+				"x402Version": 1,
+				"resource":    map[string]any{"url": fullURL},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseMainnet,
+					"asset":             x402.USDCBaseMainnet,
+					"maxAmountRequired": "200000",
+					"payTo":             testX402PayTo,
+				}},
+			},
+			wantContains: []string{"unsupported x402 version", "$0.20", "no payment was signed"},
+		},
+		{
+			name: "unsupported non-exact scheme",
+			challenge: map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": fullURL},
+				"accepts": []any{map[string]any{
+					"scheme":  "upto",
+					"network": x402.NetworkBaseMainnet,
+					"asset":   x402.USDCBaseMainnet,
+					"amount":  "300000",
+					"payTo":   testX402PayTo,
+				}},
+			},
+			wantContains: []string{"unsupported payment scheme", "$0.30", "no payment was signed"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.Header.Get("PAYMENT-SIGNATURE") != "" {
+					t.Errorf("hostile challenge must never be retried with PAYMENT-SIGNATURE")
+				}
+				write402Challenge(t, w, tc.challenge)
+			}))
+			defer server.Close()
+
+			c := newTestClientForOrigin(t, server, &config.Config{
+				BaseURL:   prodOrigin,
+				WalletKey: testX402WalletKey,
+				Auth:      config.AuthTypeX402,
+			})
+
+			_, err := c.Get(path, nil)
+			if err == nil {
+				t.Fatal("expected refusal error, got nil")
+			}
+			if requests != 1 {
+				t.Fatalf("expected exactly 1 request (zero retry/signature), got %d", requests)
+			}
+			var payErr *PaymentError
+			if !errors.As(err, &payErr) {
+				t.Fatalf("expected *PaymentError, got %T: %v", err, err)
+			}
+			if payErr.CodeStr != ErrCodePaymentRejected {
+				t.Fatalf("CodeStr = %q, want %q", payErr.CodeStr, ErrCodePaymentRejected)
+			}
+			if strings.Contains(payErr.Message, "verify the private key") {
+				t.Errorf("refusal error should not blame private key: %s", payErr.Message)
+			}
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(payErr.Message, sub) {
+					t.Errorf("error message %q missing expected substring %q", payErr.Message, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestAutomatic402CustomCapAndValidSigning(t *testing.T) {
+	const prodOrigin = "https://apiv2.laevitas.ch"
+	const devOrigin = "https://apiv2.devitas.ch"
+	const path = "/api/v1/futures/snapshot"
+
+	t.Run("valid Base mainnet quote under default cap signs and succeeds", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			if sig := r.Header.Get("PAYMENT-SIGNATURE"); sig != "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[]}`))
+				return
+			}
+			write402Challenge(t, w, map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": prodOrigin + path},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseMainnet,
+					"asset":             x402.USDCBaseMainnet,
+					"amount":            "500000", // $0.50 <= $1.00 default cap
+					"payTo":             testX402PayTo,
+					"maxTimeoutSeconds": 60,
+					"extra":             map[string]any{"name": "USD Coin", "version": "2"},
+				}},
+			})
+		}))
+		defer server.Close()
+
+		c := newTestClientForOrigin(t, server, &config.Config{
+			BaseURL:   prodOrigin,
+			WalletKey: testX402WalletKey,
+			Auth:      config.AuthTypeX402,
+		})
+		body, err := c.Get(path, nil)
+		if err != nil {
+			t.Fatalf("expected valid payment to succeed, got: %v", err)
+		}
+		if requests != 2 || string(body) != `{"data":[]}` {
+			t.Fatalf("requests=%d body=%q", requests, string(body))
+		}
+	})
+
+	t.Run("custom cap via env allows <= cap and refuses > cap", func(t *testing.T) {
+		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+		t.Setenv("LAEVITAS_X402_MAX_USDC", "5.00")
+		loaded, err := config.Load()
+		if err != nil || loaded.X402MaxUSDC != "5.00" {
+			t.Fatalf("config.Load X402MaxUSDC = %q, err = %v", loaded.X402MaxUSDC, err)
+		}
+
+		for _, tc := range []struct {
+			amount    string
+			wantOK    bool
+			wantCalls int
+		}{
+			{"5000000", true, 2},  // $5.00 == cap
+			{"5010000", false, 1}, // $5.01 > cap
+		} {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.Header.Get("PAYMENT-SIGNATURE") != "" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"ok":true}`))
+					return
+				}
+				write402Challenge(t, w, map[string]any{
+					"x402Version": 2,
+					"resource":    map[string]any{"url": prodOrigin + path},
+					"accepts": []any{map[string]any{
+						"scheme":            "exact",
+						"network":           x402.NetworkBaseMainnet,
+						"asset":             x402.USDCBaseMainnet,
+						"amount":            tc.amount,
+						"payTo":             testX402PayTo,
+						"maxTimeoutSeconds": 60,
+						"extra":             map[string]any{"name": "USD Coin", "version": "2"},
+					}},
+				})
+			}))
+
+			c := newTestClientForOrigin(t, server, &config.Config{
+				BaseURL:     prodOrigin,
+				WalletKey:   testX402WalletKey,
+				X402MaxUSDC: "5.00",
+				Auth:        config.AuthTypeX402,
+			})
+			_, err := c.Get(path, nil)
+			server.Close()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("amount %s: err = %v, wantOK = %v", tc.amount, err, tc.wantOK)
+			}
+			if requests != tc.wantCalls {
+				t.Fatalf("amount %s: requests = %d, want %d", tc.amount, requests, tc.wantCalls)
+			}
+		}
+	})
+
+	t.Run("invalid custom cap fails closed without signing", func(t *testing.T) {
+		for _, badCap := range []string{"0", "-1", "NaN", "1.1234567"} {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				write402Challenge(t, w, map[string]any{
+					"x402Version": 2,
+					"resource":    map[string]any{"url": prodOrigin + path},
+					"accepts": []any{map[string]any{
+						"scheme":  "exact",
+						"network": x402.NetworkBaseMainnet,
+						"asset":   x402.USDCBaseMainnet,
+						"amount":  "100000",
+						"payTo":   testX402PayTo,
+					}},
+				})
+			}))
+			c := newTestClientForOrigin(t, server, &config.Config{
+				BaseURL:     prodOrigin,
+				WalletKey:   testX402WalletKey,
+				X402MaxUSDC: badCap,
+				Auth:        config.AuthTypeX402,
+			})
+			_, err := c.Get(path, nil)
+			server.Close()
+			if err == nil || requests != 1 {
+				t.Fatalf("badCap=%q: expected fail-closed refusal with 1 request, got err=%v requests=%d", badCap, err, requests)
+			}
+			if !strings.Contains(err.Error(), "invalid x402_max_usdc") || !strings.Contains(err.Error(), "no payment was signed") {
+				t.Errorf("badCap=%q: unexpected error: %v", badCap, err)
+			}
+		}
+	})
+
+	t.Run("dev origin apiv2.devitas.ch allows Base Sepolia USDC quote", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			if r.Header.Get("PAYMENT-SIGNATURE") != "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":["ok"]}`))
+				return
+			}
+			write402Challenge(t, w, map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": devOrigin + path},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseSepolia,
+					"asset":             x402.USDCBaseSepolia,
+					"amount":            "100000",
+					"payTo":             testX402PayTo,
+					"maxTimeoutSeconds": 60,
+					"extra":             map[string]any{"name": "USDC", "version": "2"},
+				}},
+			})
+		}))
+		defer server.Close()
+
+		c := newTestClientForOrigin(t, server, &config.Config{
+			BaseURL:   devOrigin,
+			WalletKey: testX402WalletKey,
+			Auth:      config.AuthTypeX402,
+		})
+		body, err := c.Get(path, nil)
+		if err != nil {
+			t.Fatalf("expected Base Sepolia quote on dev origin to succeed, got: %v", err)
+		}
+		if requests != 2 || string(body) != `{"data":["ok"]}` {
+			t.Fatalf("requests=%d body=%q", requests, string(body))
+		}
+	})
+}

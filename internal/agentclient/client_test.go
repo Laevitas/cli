@@ -3,6 +3,7 @@ package agentclient
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/laevitas/cli/internal/config"
+	"github.com/laevitas/cli/internal/x402"
 )
 
 const testPrivateKey = "0000000000000000000000000000000000000000000000000000000000000001"
@@ -175,6 +177,107 @@ func TestRefusesRedirectsAndMCPDoesNotBuyCredits(t *testing.T) {
 	var reply map[string]any
 	if json.Unmarshal(out.Bytes(), &reply) != nil || reply["id"] != float64(7) || reply["error"] == nil {
 		t.Fatalf("expected structured payment refusal: %s", out.String())
+	}
+}
+
+func TestPayPassesMaxUSDCToSDKSpendControls(t *testing.T) {
+	cap250, err := usdcAtomic("2.50")
+	if err != nil {
+		t.Fatalf("usdcAtomic: %v", err)
+	}
+	payer, err := newAgentPaymentClient(testPrivateKey, x402.NetworkBaseMainnet, cap250)
+	if err != nil {
+		t.Fatalf("newAgentPaymentClient: %v", err)
+	}
+	if payer.MaxAmountAtomic().Cmp(cap250) != 0 {
+		t.Fatalf("MaxAmountAtomic = %s, want %s", payer.MaxAmountAtomic(), cap250)
+	}
+	if payer.SDKMaxAmountPerPayment() != "$2.50" {
+		t.Fatalf("SDKMaxAmountPerPayment = %q, want $2.50", payer.SDKMaxAmountPerPayment())
+	}
+	nets := payer.AllowedNetworks()
+	if len(nets) != 1 || nets[0] != x402.NetworkBaseMainnet {
+		t.Fatalf("AllowedNetworks = %v, want [%s]", nets, x402.NetworkBaseMainnet)
+	}
+
+	// Independent second defense check: even bypassing checkedPayment, the payer
+	// configured with --max-usdc=$2.50 must refuse a $2.51 offer.
+	const payURL = "https://apiv2.laevitas.ch/api/v1/x402/agents/checkouts/id/pay"
+	overRaw, _ := json.Marshal(map[string]any{
+		"x402Version": 2,
+		"resource":    map[string]any{"url": payURL},
+		"accepts": []any{map[string]any{
+			"scheme":            "exact",
+			"network":           x402.NetworkBaseMainnet,
+			"asset":             x402.USDCBaseMainnet,
+			"amount":            "2510000",
+			"payTo":             "0x0000000000000000000000000000000000000002",
+			"maxTimeoutSeconds": 60,
+		}},
+	})
+	overResp := &http.Response{
+		StatusCode: http.StatusPaymentRequired,
+		Header:     http.Header{"Payment-Required": []string{base64.StdEncoding.EncodeToString(overRaw)}},
+	}
+	if _, err := payer.HandlePaymentRequiredForURL(overResp, overRaw, payURL); err == nil {
+		t.Fatal("expected agent payment client to refuse $2.51 offer under --max-usdc 2.50")
+	}
+
+	// End-to-end Pay() with a $2.50 quote (exceeding default $1.00 automatic cap) succeeds
+	// when the user explicitly passes --max-usdc 2.50.
+	id := newUUID()
+	payCalls := 0
+	var serverURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "GET" && r.URL.Path == "/api/v1/x402/agents/checkouts/"+id {
+			fmt.Fprint(w, `{"state":"quoted"}`)
+			return
+		}
+		if r.Method == "POST" && r.URL.Path == "/api/v1/x402/agents/checkouts/"+id+"/pay" {
+			payCalls++
+			if sig := r.Header.Get("PAYMENT-SIGNATURE"); sig != "" {
+				fmt.Fprint(w, `{"state":"settled"}`)
+				return
+			}
+			challenge, _ := json.Marshal(map[string]any{
+				"x402Version": 2,
+				"resource":    map[string]any{"url": serverURL + r.URL.Path},
+				"accepts": []any{map[string]any{
+					"scheme":            "exact",
+					"network":           x402.NetworkBaseMainnet,
+					"asset":             x402.USDCBaseMainnet,
+					"amount":            "2500000",
+					"payTo":             "0x0000000000000000000000000000000000000002",
+					"maxTimeoutSeconds": 60,
+					"extra":             map[string]any{"name": "USD Coin", "version": "2"},
+				}},
+			})
+			w.Header().Set("Payment-Required", base64.StdEncoding.EncodeToString(challenge))
+			w.WriteHeader(http.StatusPaymentRequired)
+			fmt.Fprint(w, `{"error":"payment_required"}`)
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	serverURL = server.URL
+
+	c := testClient(t, server.URL)
+	c.state.Network = x402.NetworkBaseMainnet
+	c.state.Checkouts[id] = checkout{
+		Token:       strings.Repeat("b", 64),
+		AmountCents: 250,
+		PaymentURL:  server.URL + "/api/v1/x402/agents/checkouts/" + id + "/pay",
+	}
+
+	result, err := c.Pay(context.Background(), id, "2.50")
+	if err != nil {
+		t.Fatalf("Pay() with --max-usdc 2.50 failed: %v", err)
+	}
+	if result["state"] != "settled" || payCalls != 2 {
+		t.Fatalf("unexpected Pay() result=%v payCalls=%d", result, payCalls)
 	}
 }
 

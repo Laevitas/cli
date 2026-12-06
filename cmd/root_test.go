@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/laevitas/cli/internal/cmdutil"
 )
 
 func TestAugmentUnknownCommandSkipsExistingSuggestion(t *testing.T) {
@@ -60,5 +62,35 @@ func TestScanOutputFlagAndJSONErrorPrecedence(t *testing.T) {
 	}
 	if shouldEmitJSONError([]string{"-otable", "perps", "snapshot"}) {
 		t.Fatal("-otable flag should disable JSON error output")
+	}
+}
+
+func TestX402MaxUSDCFlagValidation(t *testing.T) {
+	f := rootCmd.PersistentFlags().Lookup("x402-max-usdc")
+	if f == nil {
+		t.Fatal("missing global --x402-max-usdc flag")
+	}
+	t.Cleanup(func() {
+		_ = rootCmd.PersistentFlags().Set("x402-max-usdc", "")
+		f.Changed = false
+		x402MaxUSDC = ""
+		cmdutil.X402MaxUSDC = ""
+	})
+
+	if err := rootCmd.PersistentFlags().Set("x402-max-usdc", "2.50"); err != nil {
+		t.Fatalf("set valid flag: %v", err)
+	}
+	if err := rootCmd.PersistentPreRunE(rootCmd, nil); err != nil {
+		t.Fatalf("valid --x402-max-usdc failed PersistentPreRunE: %v", err)
+	}
+	if cmdutil.X402MaxUSDC != "2.50" {
+		t.Fatalf("cmdutil.X402MaxUSDC = %q, want 2.50", cmdutil.X402MaxUSDC)
+	}
+
+	if err := rootCmd.PersistentFlags().Set("x402-max-usdc", "-1"); err != nil {
+		t.Fatalf("set invalid flag: %v", err)
+	}
+	if err := rootCmd.PersistentPreRunE(rootCmd, nil); err == nil || !strings.Contains(err.Error(), "--x402-max-usdc") {
+		t.Fatalf("expected invalid --x402-max-usdc error, got: %v", err)
 	}
 }

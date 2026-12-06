@@ -9,6 +9,19 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+### Security
+
+- **Upgraded x402 Go SDK to `github.com/x402-foundation/x402/go/v2 v2.33.0`** (migrated from `github.com/coinbase/x402/go`), resolving Dependabot alert #9 (`GHSA-qr2g-p6q7-w82m`, high severity) and bringing patched transitive dependencies (`github.com/gorilla/websocket v1.5.3`, `go.opentelemetry.io/otel/* v1.47.0`).
+- **Hardened automatic x402 402 payment signing**:
+  - Enforces a default `$1.00` USDC per-payment spend cap (configurable via `--x402-max-usdc`, `LAEVITAS_X402_MAX_USDC`, or `laevitas config set x402_max_usdc <amount>`) both in pre-signing validation and via SDK `SpendControls.MaxAmountPerPayment`.
+  - Validates every 402 challenge before signing: requires `x402Version == 2`, `scheme == "exact"`, matching normalized `resource.url`, canonical Base USDC contract, valid EVM recipient, and positive amount within cap — refusing hostile or over-cap quotes with the quoted amount stated and zero signature/retry.
+  - Replaced wildcard `eip155:*` scheme registration with Base-only registration (`eip155:8453` on production; `eip155:84532` permitted only on `https://apiv2.devitas.ch` and local HTTP origins) and keeps `ExactEvmScheme` RPC config `nil` so the SDK cannot sign unlimited on-chain Permit2 approvals.
+- **Defense-in-depth on `laevitas agent pay`**: passes the user's `--max-usdc` cap and pinned Base network into the SDK's `SpendControls.MaxAmountPerPayment` as a second check behind `checkedPayment`.
+
+### Changed
+
+- Minimum Go version bumped to **Go 1.26.10** (required by `github.com/x402-foundation/x402/go/v2 v2.33.0` and `go.opentelemetry.io/otel v1.47.0`).
+
 ## [0.15.0] — 2026-12-06
 
 ### Added

@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -50,9 +52,10 @@ type Client struct {
 	Verbose       bool
 
 	// x402 payment support
-	paymentClient *x402.PaymentClient
-	creditToken   string // cached JWT credit token
-	creditOnly    bool
+	paymentClient    *x402.PaymentClient
+	paymentConfigErr error
+	creditToken      string // cached JWT credit token
+	creditOnly       bool
 
 	// LastMeta contains metadata from the most recent request.
 	LastMeta RequestMeta
@@ -143,19 +146,54 @@ func NewClient(cfg *config.Config) *Client {
 
 	// Initialize x402 payment client if wallet key is configured and not disabled
 	if useWallet {
-		pc, err := x402.NewPaymentClient(cfg.WalletKey)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "\033[33m⚠ Invalid wallet key: %s\033[0m\n", err)
-		} else {
-			c.paymentClient = pc
-			c.creditToken = config.LoadCreditTokenFor(cfg.BaseURL, pc.Address())
-			if authType == config.AuthTypeAuto && c.creditToken != "" {
-				c.creditOnly = true
+		maxCap := big.NewInt(x402.DefaultMaxAmountAtomic)
+		if cfg.X402MaxUSDC != "" {
+			parsedCap, capErr := x402.ParseUSDCAtomic(cfg.X402MaxUSDC)
+			if capErr != nil {
+				c.paymentConfigErr = fmt.Errorf("invalid x402_max_usdc %q: %w", cfg.X402MaxUSDC, capErr)
+				fmt.Fprintf(os.Stderr, "\033[33m⚠ %s\033[0m\n", c.paymentConfigErr)
+			} else {
+				maxCap = parsedCap
+			}
+		}
+		if c.paymentConfigErr == nil {
+			pc, err := x402.NewPaymentClientWithOptions(cfg.WalletKey, x402.PaymentOptions{
+				MaxAmountAtomic: maxCap,
+				AllowTestnet:    isDevOrLocalBaseURL(c.baseURL),
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "\033[33m⚠ Invalid wallet key: %s\033[0m\n", err)
+			} else {
+				c.paymentClient = pc
+				c.creditToken = config.LoadCreditTokenFor(cfg.BaseURL, pc.Address())
+				if authType == config.AuthTypeAuto && c.creditToken != "" {
+					c.creditOnly = true
+				}
 			}
 		}
 	}
 
 	return c
+}
+
+// isDevOrLocalBaseURL returns true strictly for explicit dev/local origins where
+// Base Sepolia testnet (eip155:84532) x402 quotes are permitted. Production
+// (https://apiv2.laevitas.ch) and all other hosts allow Base mainnet only.
+func isDevOrLocalBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.User != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if scheme == "https" && host == "apiv2.devitas.ch" && (port == "" || port == "443") {
+		return true
+	}
+	if scheme == "http" && (host == "localhost" || host == "127.0.0.1") {
+		return true
+	}
+	return false
 }
 
 // WalletAddress returns the x402 wallet address, or empty if not configured.
@@ -830,7 +868,7 @@ func (c *Client) Do(method, path string, params *RequestParams) ([]byte, error) 
 				return nil, apiErr
 			}
 			// If wallet is configured (no API key), treat 401 as 402 — trigger x402 payment
-			if c.apiKey == "" && c.paymentClient != nil {
+			if c.apiKey == "" && (c.paymentClient != nil || c.paymentConfigErr != nil) {
 				result, err := c.handlePaymentRequired(method, fullURL, resp, body, path)
 				c.LastMeta.Duration = time.Since(startTime)
 				return result, err
@@ -880,6 +918,17 @@ func (c *Client) handlePaymentRequired(method, fullURL string, resp *http.Respon
 		config.ClearCreditTokenFor(c.baseURL, c.WalletAddress())
 	}
 
+	// Fail closed if x402 cap configuration was invalid
+	if c.paymentConfigErr != nil {
+		return nil, &PaymentError{
+			StatusCode:  http.StatusPaymentRequired,
+			CodeStr:     ErrCodePaymentRejected,
+			Message:     fmt.Sprintf("%s; no payment was signed.", c.paymentConfigErr),
+			Endpoint:    path,
+			ServerReply: string(body),
+		}
+	}
+
 	// No wallet configured — can't pay
 	if c.paymentClient == nil {
 		return nil, &PaymentError{
@@ -897,8 +946,19 @@ func (c *Client) handlePaymentRequired(method, fullURL string, resp *http.Respon
 		fmt.Fprintf(os.Stderr, "\n--- x402: Signing payment with wallet %s ---\n", walletAddr)
 	}
 
-	paymentHeaders, err := c.paymentClient.HandlePaymentRequired(resp, body)
+	paymentHeaders, err := c.paymentClient.HandlePaymentRequiredForURL(resp, body, fullURL)
 	if err != nil {
+		var refused *x402.PaymentRefusedError
+		if errors.As(err, &refused) {
+			return nil, &PaymentError{
+				StatusCode:  http.StatusPaymentRequired,
+				CodeStr:     ErrCodePaymentRejected,
+				Message:     fmt.Sprintf("x402 payment refused: %s", refused.Reason),
+				Endpoint:    path,
+				WalletAddr:  walletAddr,
+				ServerReply: string(body),
+			}
+		}
 		// The x402 SDK returns "insufficient_funds" / "insufficient_balance" when
 		// the wallet can't cover the payment. Distinguish that from generic
 		// signing failures so agents can branch on .error.code.
