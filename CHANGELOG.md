@@ -9,6 +9,8 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-06
+
 ### Added
 
 - Unified OAuth 2.0 login commands: `laevitas login` (browser PKCE S256 loopback flow, `--no-browser`, and headless `--device` code flow), `laevitas logout` (revokes tokens via `/oauth/revoke` and clears local `0600` credential file with warning if remote revocation fails), and `laevitas whoami` (active auth method, email/user ID, plan, scopes, `history_months` / `has_api_access`, and token expiry).
