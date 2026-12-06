@@ -84,8 +84,12 @@ and are never written to config.json or printed to terminal output.`,
 				}
 			}
 
-			if err := browser.StartOAuthLogin(cmd.Context(), canonical); err != nil {
+			negotiatedScope, err := browser.StartOAuthLogin(cmd.Context(), canonical)
+			if err != nil {
 				return oauthToCLIError(err)
+			}
+			if strings.TrimSpace(negotiatedScope) == "" {
+				negotiatedScope = oauth.BrowserScope
 			}
 
 			printer := cmdutil.MustPrinter()
@@ -94,7 +98,7 @@ and are never written to config.json or printed to terminal output.`,
 					"redirecting": true,
 					"origin":      canonical,
 					"client_id":   oauth.BrowserClientID,
-					"scopes":      oauth.SplitScopes(oauth.BrowserScope),
+					"scopes":      oauth.SplitScopes(negotiatedScope),
 				})
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Redirecting to Laevitas (%s) to sign in...\n", canonical)

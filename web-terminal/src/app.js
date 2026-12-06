@@ -228,14 +228,14 @@ function startWorker() {
     if (data.type === 'oauth-login') {
       try {
         const requestedOrigin = data.origin || origin;
-        const { authorizeUrl } = await prepareOAuthLogin({
+        const { authorizeUrl, scope } = await prepareOAuthLogin({
           oauthOrigin: requestedOrigin,
           pageLocation: location,
           storage: sessionStorage,
         });
         if (worker === instance && currentRun) {
           pendingRedirectUrl = authorizeUrl;
-          instance.postMessage({ type: 'oauth-login-result', id: data.id, ok: true });
+          instance.postMessage({ type: 'oauth-login-result', id: data.id, ok: true, scope });
         }
       } catch (error) {
         if (worker === instance && currentRun) {

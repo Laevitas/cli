@@ -724,3 +724,95 @@ test('window.laevitasTerminal.run and synthetic DOM events refuse untrusted ask 
   expect(cancelledErr).toContain('cancelled by the user');
   expect(backendHits).toBe(0);
 });
+
+test('browser login negotiates scope without ask and laevitas ask fails cleanly without clearing session',async({page})=>{
+  const oauthAccessToken='lvt_prod_no_ask_scope_token';
+  const backendOrigin='https://be.devitas.ch';
+  const corsHeaders={
+    'access-control-allow-origin':'*',
+    'access-control-allow-methods':'GET, POST, OPTIONS',
+    'access-control-allow-headers':'authorization, content-type',
+  };
+  let capturedAuthorize=null;
+  let backendHits=0;
+
+  await page.route(origin+'/**',async route=>{
+    const req=route.request(), u=new URL(req.url()), pathname=u.pathname;
+    if(req.method()==='OPTIONS') { await route.fulfill({status:204,headers:corsHeaders}); return; }
+    if(pathname==='/.well-known/oauth-authorization-server') {
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({
+          issuer:origin,
+          authorization_endpoint:origin+'/oauth/authorize',
+          token_endpoint:origin+'/oauth/token',
+          revocation_endpoint:origin+'/oauth/revoke',
+          userinfo_endpoint:origin+'/oauth/userinfo',
+          scopes_supported:['read','mcp:tools','offline_access'],
+        }),
+      });
+      return;
+    }
+    if(pathname==='/oauth/authorize') {
+      capturedAuthorize=Object.fromEntries(u.searchParams.entries());
+      const redirectBack=`${capturedAuthorize.redirect_uri}?code=prod-no-ask-code&state=${encodeURIComponent(capturedAuthorize.state)}`;
+      await route.fulfill({status:302,headers:{location:redirectBack}});
+      return;
+    }
+    if(pathname==='/oauth/token') {
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({access_token:oauthAccessToken,token_type:'Bearer',expires_in:3600,scope:'read'}),
+      });
+      return;
+    }
+    if(pathname==='/oauth/userinfo') {
+      await route.fulfill({
+        status:200,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify({sub:'usr-no-ask',email:'read-only@laevitas.ch',plan:'pro',scopes:['read'],history_months:12,has_api_access:true}),
+      });
+      return;
+    }
+    await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:'{}'});
+  });
+
+  await page.route(backendOrigin+'/**',async route=>{
+    backendHits++;
+    await route.abort();
+  });
+
+  await page.goto('/');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  await page.fill('#command','login');
+  await Promise.all([
+    page.waitForResponse(r=>r.url()===origin+'/oauth/userinfo'&&r.request().method()==='GET'),
+    page.press('#command','Enter'),
+  ]);
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  expect(capturedAuthorize).toBeTruthy();
+  expect(capturedAuthorize.scope).toBe('read');
+
+  await page.fill('#command','ask "Where is BTC gamma flip?"');
+  await page.press('#command','Enter');
+  await expect(page.locator('#output')).toContainText("The assistant isn't available on this account yet.",{timeout:45000});
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+
+  const outText=await page.locator('#output').textContent();
+  expect(outText.toLowerCase()).not.toContain('log in again');
+  expect(outText.toLowerCase()).not.toContain('laevitas login');
+  expect(backendHits).toBe(0);
+
+  // Active OAuth session must remain intact for normal data commands and whoami.
+  const whoami=await page.evaluate(()=>window.laevitasTerminal.run({args:['whoami']}));
+  expect(whoami.exitCode).toBe(0);
+  expect(whoami.json.data.email).toBe('read-only@laevitas.ch');
+  expect(whoami.json.data.scopes).toEqual(['read']);
+});
