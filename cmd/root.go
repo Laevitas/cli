@@ -109,7 +109,7 @@ WebSocket protocol:  https://apiv2.laevitas.ch/websocket/`,
 		}
 
 		cmdutil.BaseURL = baseURL
-		if cmd.Flags().Changed("x402-max-usdc") {
+		if cmd.Flags().Changed("x402-max-usdc") || rootCmd.PersistentFlags().Changed("x402-max-usdc") {
 			if _, err := x402.ParseUSDCAtomic(x402MaxUSDC); err != nil {
 				return fmt.Errorf("invalid --x402-max-usdc %q: %w", x402MaxUSDC, err)
 			}
