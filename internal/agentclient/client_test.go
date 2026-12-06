@@ -281,11 +281,11 @@ func TestPayPassesMaxUSDCToSDKSpendControls(t *testing.T) {
 	}
 
 	// Explicit agent pay --max-usdc is NOT capped at the $100 automatic 402 hard ceiling.
-	cap250, err := usdcAtomic("250.00")
+	cap250USD, err := usdcAtomic("250.00")
 	if err != nil {
 		t.Fatalf("usdcAtomic(250.00): %v", err)
 	}
-	largePayer, err := newAgentPaymentClient(testPrivateKey, x402.NetworkBaseMainnet, cap250)
+	largePayer, err := newAgentPaymentClient(testPrivateKey, x402.NetworkBaseMainnet, cap250USD)
 	if err != nil {
 		t.Fatalf("agent pay must permit explicit --max-usdc > $100 automatic ceiling: %v", err)
 	}
