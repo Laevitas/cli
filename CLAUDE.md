@@ -127,7 +127,7 @@ When built via `make build`, ldflags inject version/commit/date and take priorit
 ## Code Conventions
 
 ### Go style
-- Go 1.25. Keep implementation straightforward and avoid clever abstractions.
+- Go 1.26. Keep implementation straightforward and avoid clever abstractions.
 - Cobra for CLI framework. Every subcommand follows the same pattern (see below).
 - `fmt.Fprintf(os.Stderr, ...)` for user-facing messages. `output.Errorf`/`Successf`/`Warnf` for styled messages.
 - Errors bubble up through cobra. `SilenceErrors: true` on rootCmd — errors printed in `Execute()`.
@@ -284,7 +284,7 @@ The display cap is purely a render-time concern in `internal/output/book_table.g
 | `github.com/charmbracelet/lipgloss` | Terminal styling (table formatting) |
 | `github.com/charmbracelet/bubbletea` | Live WebSocket TUI rendering |
 | `github.com/coder/websocket` | WebSocket client |
-| `github.com/coinbase/x402/go` | x402 payment support |
+| `github.com/x402-foundation/x402/go/v2` | x402 payment support |
 | `github.com/guptarohit/asciigraph` | ASCII line charts |
 | `github.com/briandowns/spinner` | Loading spinner animation |
 | `golang.org/x/term` | Terminal detection, raw mode, size |

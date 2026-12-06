@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"net/http"
 
-	x402sdk "github.com/coinbase/x402/go"
-	x402http "github.com/coinbase/x402/go/http"
-	evmclient "github.com/coinbase/x402/go/mechanisms/evm/exact/client"
-	evmsigner "github.com/coinbase/x402/go/signers/evm"
+	x402sdk "github.com/x402-foundation/x402/go/v2"
+	x402http "github.com/x402-foundation/x402/go/v2/http"
+	evmclient "github.com/x402-foundation/x402/go/v2/mechanisms/evm/exact/client"
+	evmsigner "github.com/x402-foundation/x402/go/v2/signers/evm"
 )
 
-// PaymentClient wraps the coinbase x402 SDK for creating signed payments.
+// PaymentClient wraps the x402 SDK for creating signed payments.
 type PaymentClient struct {
 	x402Client *x402sdk.X402Client
 	httpClient *x402http.HTTPClient
@@ -26,8 +26,8 @@ func NewPaymentClient(privateKeyHex string) (*PaymentClient, error) {
 		return nil, fmt.Errorf("invalid wallet key: %w", err)
 	}
 
-	client := x402sdk.Newx402Client()
-	client.Register("eip155:*", evmclient.NewExactEvmScheme(signer))
+	client := x402sdk.Newx402Client(x402sdk.WithSpendControlsDisabled())
+	client.Register("eip155:*", evmclient.NewExactEvmScheme(signer, nil))
 
 	httpClient := x402http.NewClient(client)
 
