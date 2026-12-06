@@ -432,15 +432,16 @@ func (c *Client) Pay(ctx context.Context, id, maxUSDC string) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
-	// Pass the single validated Base offer to the official x402 signer.
+	// Pass the single validated Base offer to the official x402 signer with
+	// --max-usdc enforced inside the SDK as a second defense behind checkedPayment.
 	responseCopy := *res
 	responseCopy.Header = res.Header.Clone()
 	responseCopy.Header.Set("Payment-Required", base64.StdEncoding.EncodeToString(filtered))
-	payer, err := x402.NewPaymentClient(c.cfg.WalletKey)
+	payer, err := newAgentPaymentClient(c.cfg.WalletKey, c.state.Network, cap)
 	if err != nil {
-		return nil, fmt.Errorf("invalid wallet signer")
+		return nil, fmt.Errorf("invalid wallet signer: %w", err)
 	}
-	signed, err := payer.HandlePaymentRequired(&responseCopy, filtered)
+	signed, err := payer.HandlePaymentRequiredForURL(&responseCopy, filtered, q.PaymentURL)
 	if err != nil {
 		return nil, fmt.Errorf("could not sign the quoted payment: %w", err)
 	}
@@ -452,6 +453,14 @@ func (c *Client) Pay(ctx context.Context, id, maxUSDC string) (map[string]any, e
 		return nil, fmt.Errorf("%w; run laevitas agent status %s", err, id)
 	}
 	return decode(data, res)
+}
+
+func newAgentPaymentClient(walletKey, network string, cap *big.Int) (*x402.PaymentClient, error) {
+	return x402.NewPaymentClientWithOptions(walletKey, x402.PaymentOptions{
+		MaxAmountAtomic: cap,
+		AllowedNetworks: []string{network},
+		AllowTestnet:    network == x402.NetworkBaseSepolia,
+	})
 }
 func checkedPayment(body []byte, header string, q checkout, network string, cap *big.Int) ([]byte, error) {
 	if header != "" {
