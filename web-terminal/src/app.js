@@ -1,11 +1,12 @@
 import { agentRequest, connectWallet, discoverWallets } from './wallet.js';
-import { commandTimeoutMs, extractFlagValue, isAskCommand, parseCommand, safeOutput, validateArgs } from './commands.js';
+import { commandTimeoutMs, extractFlagValue, formatWelcomeText, isAskCommand, parseCommand, safeOutput, validateArgs } from './commands.js';
 import {
   backendOriginForAPI,
   canonicalOrigin,
   clearOAuthSession,
   consumePendingTransaction,
   defaultOriginsForHost,
+  discoverAskScopeSupport,
   exchangeAuthorizationCode,
   isAllowedBackendOrigin,
   isAllowedOAuthOrigin,
@@ -388,6 +389,7 @@ async function completeOAuthCallback(captured) {
 
 async function load() {
   try {
+    const askSupportPromise = discoverAskScopeSupport(origin);
     const metadata = await fetch('/build.json', { cache: 'no-store' }).then(r => { if (!r.ok) throw new Error(); return r.json(); });
     const [bytes, runtime] = await Promise.all(['laevitas.wasm', 'worker.js'].map(async file => {
       const response = await fetch(`/${file}`, { cache: 'no-cache', credentials: 'omit', redirect: 'error' });
@@ -400,7 +402,8 @@ async function load() {
     cliBuild = metadata; module = await WebAssembly.compile(bytes);
     workerURL = URL.createObjectURL(new Blob([runtime], { type: 'text/javascript' }));
     $('version').textContent = `v${metadata.version}`;
-    display('', 'Welcome to Laevitas Terminal.\n\nTry: login\n     whoami\n     agent sample\n     agent catalog\n     ask "What is BTC perp funding right now?"\n\nSign in with your Laevitas account (`login`) or connect your wallet (`agent login`).\nOAuth credentials stay strictly in tab memory and sessionStorage.');
+    const askSupported = await askSupportPromise;
+    display('', formatWelcomeText({ askSupported }));
     if (pendingOAuthCallback) {
       await completeOAuthCallback(pendingOAuthCallback);
     }

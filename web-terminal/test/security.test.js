@@ -4,12 +4,13 @@ import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkedChallenge } from '../src/wallet.js';
-import { commandTimeoutMs, extractFlagValue, isAskCommand, parseCommand, validateArgs, safeOutput } from '../src/commands.js';
+import { commandTimeoutMs, extractFlagValue, formatWelcomeText, isAskCommand, parseCommand, validateArgs, safeOutput } from '../src/commands.js';
 import {
   OAUTH_CLIENT_ID,
   OAUTH_SCOPES,
   PENDING_TX_KEY,
   OAUTH_SESSION_KEY,
+  advertisesScope,
   backendOriginForAPI,
   buildAuthorizeURL,
   canonicalOrigin,
@@ -17,6 +18,7 @@ import {
   constantTimeEqual,
   consumePendingTransaction,
   defaultOriginsForHost,
+  discoverAskScopeSupport,
   discoverOAuthEndpoints,
   exchangeAuthorizationCode,
   generatePKCEAndState,
@@ -412,4 +414,75 @@ test('OAuth scope negotiation filters default browser scopes against discovery s
   });
   assert.equal(devPrepared.scope, 'read ask');
   assert.equal(new URL(devPrepared.authorizeUrl).searchParams.get('scope'), 'read ask');
+});
+
+test('welcome text and ask scope discovery fail closed unless discovery advertises ask', async () => {
+  assert.equal(advertisesScope(['read', 'mcp:tools', 'ask', 'offline_access'], 'ask'), true);
+  assert.equal(advertisesScope(['read', ' ask '], 'ask'), true);
+  assert.equal(advertisesScope(['read', 'mcp:tools', 'offline_access'], 'ask'), false);
+  assert.equal(advertisesScope([], 'ask'), false);
+  assert.equal(advertisesScope(null, 'ask'), false);
+  assert.equal(advertisesScope(['ask'], ''), false);
+
+  assert.equal(
+    await discoverAskScopeSupport('https://apiv2.devitas.ch', async () => ({
+      status: 200,
+      json: async () => ({
+        issuer: 'https://apiv2.devitas.ch',
+        scopes_supported: ['read', 'mcp:tools', 'ask', 'offline_access'],
+      }),
+    })),
+    true,
+  );
+  assert.equal(
+    await discoverAskScopeSupport('https://apiv2.laevitas.ch', async () => ({
+      status: 200,
+      json: async () => ({
+        issuer: 'https://apiv2.laevitas.ch',
+        scopes_supported: ['read', 'mcp:tools', 'offline_access'],
+      }),
+    })),
+    false,
+  );
+  assert.equal(
+    await discoverAskScopeSupport('https://apiv2.laevitas.ch', async () => ({
+      status: 200,
+      json: async () => ({ issuer: 'https://apiv2.laevitas.ch' }),
+    })),
+    false,
+  );
+  assert.equal(
+    await discoverAskScopeSupport('https://apiv2.laevitas.ch', async () => ({
+      status: 500,
+      json: async () => ({ error: 'server_error' }),
+    })),
+    false,
+  );
+  assert.equal(
+    await discoverAskScopeSupport('https://apiv2.laevitas.ch', async () => {
+      throw new Error('network error');
+    }),
+    false,
+  );
+  assert.equal(
+    await discoverAskScopeSupport('https://apiv2.laevitas.ch', async () => ({
+      status: 200,
+      json: async () => ({ issuer: 'https://evil.example', scopes_supported: ['read', 'ask'] }),
+    })),
+    false,
+  );
+
+  const withAsk = formatWelcomeText({ askSupported: true });
+  assert.match(withAsk, /Welcome to Laevitas Terminal\./);
+  assert.match(withAsk, /Try: login/);
+  assert.match(withAsk, /agent catalog/);
+  assert.match(withAsk, /ask "What is BTC perp funding right now\?"/);
+
+  const withoutAsk = formatWelcomeText({ askSupported: false });
+  assert.match(withoutAsk, /Welcome to Laevitas Terminal\./);
+  assert.match(withoutAsk, /Try: login/);
+  assert.match(withoutAsk, /agent catalog/);
+  assert.doesNotMatch(withoutAsk, /ask "/);
+
+  assert.equal(formatWelcomeText(), withoutAsk);
 });

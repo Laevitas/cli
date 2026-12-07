@@ -163,7 +163,7 @@ export function validatePinnedEndpoint(rawEndpoint, expectedCanonicalOrigin) {
   return u.toString();
 }
 
-export async function discoverOAuthEndpoints(oauthOrigin, fetchImpl = globalThis.fetch) {
+export async function discoverOAuthEndpoints(oauthOrigin, fetchImpl = globalThis.fetch, { timeoutMs = 10000 } = {}) {
   const canonical = canonicalOrigin(oauthOrigin);
   const endpoints = {
     issuer: canonical,
@@ -182,7 +182,7 @@ export async function discoverOAuthEndpoints(oauthOrigin, fetchImpl = globalThis
       redirect: 'error',
       cache: 'no-store',
       referrerPolicy: 'no-referrer',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     return endpoints;
@@ -220,6 +220,21 @@ export async function discoverOAuthEndpoints(oauthOrigin, fetchImpl = globalThis
       .map(s => s.trim());
   }
   return endpoints;
+}
+
+export function advertisesScope(scopesSupported, targetScope) {
+  const target = typeof targetScope === 'string' ? targetScope.trim() : '';
+  if (!target || !Array.isArray(scopesSupported)) return false;
+  return scopesSupported.some(s => typeof s === 'string' && s.trim() === target);
+}
+
+export async function discoverAskScopeSupport(oauthOrigin, fetchImpl = globalThis.fetch, { timeoutMs = 3000 } = {}) {
+  try {
+    const endpoints = await discoverOAuthEndpoints(oauthOrigin, fetchImpl, { timeoutMs });
+    return advertisesScope(endpoints.scopesSupported, 'ask');
+  } catch {
+    return false;
+  }
 }
 
 export function negotiateOAuthScope(requestedScope = '', defaultScope = OAUTH_SCOPES, scopesSupported = []) {
