@@ -60,3 +60,23 @@ export function safeOutput(value) {
   // Output is always inserted as text, never HTML. Remove terminal control codes.
   return String(value).replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, 1024 * 1024);
 }
+
+export function formatWelcomeText({ askSupported = false } = {}) {
+  const examples = [
+    'Try: login',
+    '     whoami',
+    '     agent sample',
+    '     agent catalog',
+  ];
+  if (askSupported) {
+    examples.push('     ask "What is BTC perp funding right now?"');
+  }
+  return [
+    'Welcome to Laevitas Terminal.',
+    '',
+    ...examples,
+    '',
+    'Sign in with your Laevitas account (`login`) or connect your wallet (`agent login`).',
+    'OAuth credentials stay strictly in tab memory and sessionStorage.',
+  ].join('\n');
+}

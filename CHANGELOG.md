@@ -9,6 +9,10 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+### Fixed
+
+- Browser terminal (`web-terminal/`) now checks OAuth discovery (`/.well-known/oauth-authorization-server`) on load and hides the `ask "…"` example from the welcome text unless the login server advertises the `ask` scope (failing closed on omitted scopes or discovery errors), matching production where `ask` is not yet available.
+
 ## [0.15.2] — 2026-12-07
 
 ### Fixed

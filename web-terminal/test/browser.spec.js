@@ -816,3 +816,65 @@ test('browser login negotiates scope without ask and laevitas ask fails cleanly 
   expect(whoami.json.data.email).toBe('read-only@laevitas.ch');
   expect(whoami.json.data.scopes).toEqual(['read']);
 });
+
+test('welcome text shows ask example only when OAuth discovery advertises the ask scope',async({page})=>{
+  const corsHeaders={
+    'access-control-allow-origin':'*',
+    'access-control-allow-methods':'GET, OPTIONS',
+    'access-control-allow-headers':'accept, content-type',
+  };
+  let discoveryResponse={status:200,body:{
+    issuer:origin,
+    authorization_endpoint:origin+'/oauth/authorize',
+    token_endpoint:origin+'/oauth/token',
+    revocation_endpoint:origin+'/oauth/revoke',
+    userinfo_endpoint:origin+'/oauth/userinfo',
+    scopes_supported:['read','mcp:tools','ask','offline_access'],
+  }};
+  await page.route(origin+'/**',async route=>{
+    const req=route.request(), pathname=new URL(req.url()).pathname;
+    if(req.method()==='OPTIONS') { await route.fulfill({status:204,headers:corsHeaders}); return; }
+    if(pathname==='/.well-known/oauth-authorization-server') {
+      await route.fulfill({
+        status:discoveryResponse.status,
+        contentType:'application/json',
+        headers:corsHeaders,
+        body:JSON.stringify(discoveryResponse.body),
+      });
+      return;
+    }
+    await route.fulfill({status:200,contentType:'application/json',headers:corsHeaders,body:'{}'});
+  });
+
+  // Case A: login server advertises `ask` scope -> welcome text includes the `ask "..."` example.
+  await page.goto('/');
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  await expect(page.locator('#output')).toContainText('Welcome to Laevitas Terminal.');
+  await expect(page.locator('#output')).toContainText('Try: login');
+  await expect(page.locator('#output')).toContainText('agent catalog');
+  await expect(page.locator('#output')).toContainText('ask "What is BTC perp funding right now?"');
+
+  // Case B: login server omits `ask` from scopes_supported (e.g. production) -> welcome text hides the `ask "..."` example.
+  discoveryResponse={status:200,body:{
+    issuer:origin,
+    authorization_endpoint:origin+'/oauth/authorize',
+    token_endpoint:origin+'/oauth/token',
+    revocation_endpoint:origin+'/oauth/revoke',
+    userinfo_endpoint:origin+'/oauth/userinfo',
+    scopes_supported:['read','mcp:tools','offline_access'],
+  }};
+  await page.reload();
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  await expect(page.locator('#output')).toContainText('Welcome to Laevitas Terminal.');
+  await expect(page.locator('#output')).toContainText('Try: login');
+  await expect(page.locator('#output')).toContainText('agent catalog');
+  await expect(page.locator('#output')).not.toContainText('ask "What is BTC perp funding right now?"');
+  await expect(page.locator('#output')).not.toContainText('ask "');
+
+  // Fail closed: discovery failure hides the `ask "..."` example and still loads the terminal cleanly.
+  discoveryResponse={status:500,body:{error:'server_error'}};
+  await page.reload();
+  await expect(page.locator('#command')).toBeEnabled({timeout:45000});
+  await expect(page.locator('#output')).toContainText('Welcome to Laevitas Terminal.');
+  await expect(page.locator('#output')).not.toContainText('ask "');
+});
