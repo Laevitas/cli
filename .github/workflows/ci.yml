@@ -39,5 +39,21 @@ jobs:
           cache-dependency-path: web-terminal/package-lock.json
       - run: npm ci --ignore-scripts && npm test && npm run build
         working-directory: web-terminal
+      - name: Verify WASM dependencies and 24 MiB size gate
+        run: |
+          deps=$(GOOS=js GOARCH=wasm go list -deps .)
+          forbidden=$(printf '%s\n' "$deps" | grep -E '^(github\.com/x402-foundation/x402|github\.com/ethereum/go-ethereum|go\.opentelemetry\.io/otel)' || true)
+          if [ -n "$forbidden" ]; then
+            echo "Forbidden native payment/crypto/telemetry packages found in js/wasm dependency graph:"
+            echo "$forbidden"
+            exit 1
+          fi
+          size=$(stat -c%s web-terminal/dist/laevitas.wasm)
+          mib=$(awk -v b="$size" 'BEGIN { printf "%.2f", b / (1024 * 1024) }')
+          echo "laevitas.wasm size: ${size} bytes (${mib} MiB; max 25165824 bytes / 24.00 MiB)"
+          if [ "$size" -gt 25165824 ]; then
+            echo "ERROR: laevitas.wasm exceeds 24 MiB (${size} > 25165824 bytes)"
+            exit 1
+          fi
       - run: npx playwright install --with-deps chromium && npm run test:browser
         working-directory: web-terminal

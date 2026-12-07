@@ -22,8 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ethereum/go-ethereum/accounts"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/config"
 	"github.com/laevitas/cli/internal/x402"
@@ -66,11 +64,11 @@ func New(cfg *config.Config) (*Client, error) {
 	c := &Client{cfg: cfg, origin: strings.ToLower(u.Scheme + "://" + u.Host), http: &http.Client{Timeout: 30 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}
 	if cfg.WalletKey != "" {
-		key, err := crypto.HexToECDSA(strings.TrimPrefix(cfg.WalletKey, "0x"))
+		addr, err := walletAddressFromPrivateKey(cfg.WalletKey)
 		if err != nil {
-			return nil, fmt.Errorf("invalid local wallet key")
+			return nil, err
 		}
-		c.wallet = crypto.PubkeyToAddress(key.PublicKey).Hex()
+		c.wallet = addr
 	}
 	path, err := config.Path()
 	if err != nil {
@@ -232,16 +230,11 @@ func (c *Client) Login(ctx context.Context) (map[string]any, error) {
 		ie != nil || ee != nil || time.Since(issued) > time.Minute || time.Until(issued) > time.Minute || time.Until(expires) <= 0 || !expires.After(issued) || expires.Sub(issued) > 5*time.Minute || message != expected {
 		return nil, fmt.Errorf("wallet sign-in challenge did not match the API origin, wallet, network or expiry")
 	}
-	key, err := crypto.HexToECDSA(strings.TrimPrefix(c.cfg.WalletKey, "0x"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid wallet key")
-	}
-	signature, err := crypto.Sign(accounts.TextHash([]byte(message)), key)
+	sigHex, err := signPersonalMessage(c.cfg.WalletKey, message)
 	if err != nil {
 		return nil, err
 	}
-	signature[64] += 27
-	result, err := c.call(ctx, "POST", prefix+"auth/verify", map[string]string{"challengeId": field("id"), "challengeToken": field("token"), "signature": "0x" + hex.EncodeToString(signature)}, false)
+	result, err := c.call(ctx, "POST", prefix+"auth/verify", map[string]string{"challengeId": field("id"), "challengeToken": field("token"), "signature": sigHex}, false)
 	if err != nil {
 		return nil, err
 	}
