@@ -9,6 +9,8 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+## [0.15.2] — 2026-12-07
+
 ### Fixed
 
 - Excluded the x402 payment SDK (`github.com/x402-foundation/x402/go/v2`), `go-ethereum`, and OpenTelemetry dependencies from the `js/wasm` browser terminal build (`internal/x402` split into pure-Go `common.go` + native `payment.go` + lightweight `payment_js.go` stub; `internal/agentclient` EVM private-key signing and partner discovery gated to native builds; native-only `wallet`, `config`, and `update` commands registered only on `!js`), keeping `laevitas.wasm` well under Cloudflare Pages' 25 MiB file-size limit.
