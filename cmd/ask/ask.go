@@ -1276,17 +1276,17 @@ func mapHTTPError(status int, body []byte, wwwAuth string) *cmdutil.CLIError {
 				CodeStr:    cmdutil.ErrCodeAskCreditsExhausted,
 				StatusCode: status,
 				Message:    msg,
-				Suggestion: "Top up your AI credits in your Laevitas billing settings at https://app.laevitas.ch/billing.",
+				Suggestion: "Top up your credits at https://app.laevitas.ch/profile/subscription/credits.",
 			}
 		}
 		if msg == "" {
-			msg = "A paid Laevitas plan is required to use `laevitas ask`."
+			msg = "An active Laevitas plan or available credits are required to use `laevitas ask`."
 		}
 		return &cmdutil.CLIError{
 			CodeStr:    cmdutil.ErrCodeAskPlanRequired,
 			StatusCode: status,
 			Message:    msg,
-			Suggestion: "Upgrade your Laevitas subscription at https://app.laevitas.ch/billing to enable the AI assistant.",
+			Suggestion: "Manage your plan at https://app.laevitas.ch/profile/subscription or top up credits at https://app.laevitas.ch/profile/subscription/credits.",
 		}
 
 	case http.StatusConflict:
@@ -1346,14 +1346,14 @@ func mapStreamError(code, msg string) *cmdutil.CLIError {
 			CodeStr:    cmdutil.ErrCodeAskCreditsExhausted,
 			StatusCode: http.StatusPaymentRequired,
 			Message:    msg,
-			Suggestion: "Top up your AI credits at https://app.laevitas.ch/billing.",
+			Suggestion: "Top up your credits at https://app.laevitas.ch/profile/subscription/credits.",
 		}
 	case strings.Contains(combined, "plan") || strings.Contains(combined, "subscription"):
 		return &cmdutil.CLIError{
 			CodeStr:    cmdutil.ErrCodeAskPlanRequired,
 			StatusCode: http.StatusPaymentRequired,
 			Message:    msg,
-			Suggestion: "Upgrade your Laevitas plan at https://app.laevitas.ch/billing.",
+			Suggestion: "Manage your plan at https://app.laevitas.ch/profile/subscription or top up credits at https://app.laevitas.ch/profile/subscription/credits.",
 		}
 	default:
 		return &cmdutil.CLIError{

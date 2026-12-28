@@ -228,6 +228,12 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 				if !errors.As(err, &cliErr) || cliErr.Code() != tc.wantCode {
 					t.Fatalf("got err=%v, want code %s", err, tc.wantCode)
 				}
+				if strings.Contains(cliErr.Suggestion, "/billing") {
+					t.Fatalf("unexpected stale /billing URL in suggestion: %q", cliErr.Suggestion)
+				}
+				if !strings.Contains(cliErr.Suggestion, "/profile/subscription") {
+					t.Fatalf("expected /profile/subscription URL in suggestion: %q", cliErr.Suggestion)
+				}
 			})
 		}
 	})
