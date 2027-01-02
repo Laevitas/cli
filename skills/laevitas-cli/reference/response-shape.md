@@ -45,7 +45,7 @@ Branch on `.error.code` (stable), never on `.error.message` (prose, may change b
 | `WALLET_NOT_CONFIGURED` | 402 — payment needed, wallet path requested, but no key set. Set `LAEVITAS_WALLET_KEY` or run `laevitas wallet set-key 0x<hex>`. |
 | `INSUFFICIENT_BALANCE` | 402 — wallet exists but lacks USDC on Base. The envelope includes `wallet_address`; fund it. |
 | `PAYMENT_REJECTED` | 4xx after signing — server bounced the signed payment. Verify wallet config; not retryable without intervention. |
-| `PAYMENT_UNCONFIRMED` | 409 after signing — the payment is still being confirmed or was already used. Do not pay again; show the message, it carries the payment reference. |
+| `PAYMENT_UNCONFIRMED` | After signing: 409, 5xx or a lost answer — nobody knows yet whether the payment was charged. Do not pay or retry automatically; show the message, it carries the payment reference if the server sent one. |
 | `BAD_REQUEST` | 4xx — fix params and retry |
 | `NOT_FOUND` | 404 — instrument or path doesn't exist (often a guessed instrument name — use `catalog`) |
 | `SERVER_ERROR` | 5xx — transient, retry with backoff |

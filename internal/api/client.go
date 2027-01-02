@@ -239,7 +239,7 @@ const (
 	ErrCodeWalletNotConfigured = "WALLET_NOT_CONFIGURED" // 402 hit, no wallet key set
 	ErrCodeInsufficientBalance = "INSUFFICIENT_BALANCE"  // wallet exists, lacks USDC on Base
 	ErrCodePaymentRejected     = "PAYMENT_REJECTED"      // signed payment validated server-side and bounced
-	ErrCodePaymentUnconfirmed  = "PAYMENT_UNCONFIRMED"   // signed payment sent, still being confirmed; do not pay again
+	ErrCodePaymentUnconfirmed  = "PAYMENT_UNCONFIRMED"   // signed payment sent, outcome not known; do not pay again
 )
 
 // APIError represents a structured error from the API.
@@ -295,6 +295,11 @@ type PaymentError struct {
 	Endpoint    string
 	WalletAddr  string // optional, included in envelope when known
 	ServerReply string // optional, raw server message body
+	Err         error  // optional, what ended the connection after the payment was sent
+}
+
+func (e *PaymentError) Unwrap() error {
+	return e.Err
 }
 
 func (e *PaymentError) Error() string {
@@ -1027,18 +1032,18 @@ func (c *Client) handlePaymentRequired(method, fullURL string, resp *http.Respon
 		fmt.Fprintf(os.Stderr, "\n--- x402 RETRY REQUEST ---\n%s", dumpStr)
 	}
 
+	// Go resends a GET by itself when a reused connection drops. The server would refuse the used signature,
+	// and a charged payment would look rejected, so a payment gets a new connection.
+	c.httpClient.CloseIdleConnections()
 	retryResp, err := c.httpClient.Do(retryReq)
 	if err != nil {
-		if isNetworkError(err) {
-			return nil, &NetworkError{Err: err, BaseURL: c.baseURL}
-		}
-		return nil, fmt.Errorf("x402 retry failed: %w", err)
+		return nil, unansweredPayment(err, path, walletAddr)
 	}
 
 	retryBody, err := io.ReadAll(retryResp.Body)
 	retryResp.Body.Close()
 	if err != nil {
-		return nil, fmt.Errorf("reading x402 retry response: %w", err)
+		return nil, unansweredPayment(err, path, walletAddr)
 	}
 
 	if c.Verbose {
@@ -1065,7 +1070,8 @@ func (c *Client) handlePaymentRequired(method, fullURL string, resp *http.Respon
 	// Payment was signed but server rejected it — build a helpful error
 	msg := c.buildPaymentErrorMessage(retryResp.StatusCode, retryBody, walletAddr)
 	code := ErrCodePaymentRejected
-	if retryResp.StatusCode == http.StatusConflict {
+	// A server error does not say what happened to the payment.
+	if retryResp.StatusCode == http.StatusConflict || retryResp.StatusCode >= http.StatusInternalServerError {
 		code = ErrCodePaymentUnconfirmed
 	}
 	return nil, &PaymentError{
@@ -1075,6 +1081,17 @@ func (c *Client) handlePaymentRequired(method, fullURL string, resp *http.Respon
 		Endpoint:    path,
 		WalletAddr:  walletAddr,
 		ServerReply: string(retryBody),
+	}
+}
+
+// unansweredPayment reports a signed payment whose answer was lost, so nobody knows whether it was charged.
+func unansweredPayment(err error, path, walletAddr string) *PaymentError {
+	return &PaymentError{
+		CodeStr:    ErrCodePaymentUnconfirmed,
+		Message:    fmt.Sprintf("Your payment is not confirmed, because the connection failed after it was sent. It may have been charged. Do not pay again before you have checked your wallet.\n  Wallet: %s", walletAddr),
+		Endpoint:   path,
+		WalletAddr: walletAddr,
+		Err:        err,
 	}
 }
 
@@ -1122,8 +1139,11 @@ func (c *Client) buildPaymentErrorMessage(statusCode int, body []byte, walletAdd
 		}
 		return "Your payment is still being confirmed. Do not pay again."
 	default:
-		if statusCode >= http.StatusInternalServerError && serverMsg != "" {
-			return fmt.Sprintf("Request failed (HTTP %d): %s", statusCode, serverMsg)
+		if statusCode >= http.StatusInternalServerError {
+			if parsed.Message != "" {
+				return fmt.Sprintf("Request failed (HTTP %d): %s", statusCode, parsed.Message)
+			}
+			return fmt.Sprintf("Request failed (HTTP %d) after your payment was sent. It may have been charged. Do not pay again before you have checked your wallet.\n  Wallet: %s", statusCode, walletAddr)
 		}
 		if serverMsg != "" {
 			return fmt.Sprintf("Payment failed (HTTP %d): %s", statusCode, serverMsg)

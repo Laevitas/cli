@@ -12,7 +12,7 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 ### Fixed
 
 - A payment that is still being confirmed is no longer called failed. The message says so and carries the payment reference, `-o json` uses the new code `PAYMENT_UNCONFIRMED` and does not suggest buying more credits.
-- `laevitas watch` stops when a payment is still being confirmed, instead of sending another one.
+- `laevitas watch` stops when a payment is not confirmed, also when the connection drops, times out or its answer cannot be read after the payment was sent. It no longer sends another payment with the next refresh. Refreshes without a payment are repeated as before.
 
 ## [0.15.3] — 2027-01-02
 

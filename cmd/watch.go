@@ -158,7 +158,7 @@ func runWatch(args []string) error {
 
 				data, fetchErr := client.Get(endpoint, params)
 
-				// The next refresh would sign a new payment while this one is open.
+				// The next refresh would sign a new payment while this one may be charged.
 				if isUnconfirmedPayment(fetchErr) {
 					watchExit()
 					return fetchErr

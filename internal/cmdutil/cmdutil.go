@@ -1134,7 +1134,9 @@ func PrintErrorEnvelope(p *output.Printer, err error) {
 		}
 	case errors.As(err, &payErr):
 		errObj["code"] = payErr.Code()
-		errObj["status"] = payErr.StatusCode
+		if payErr.StatusCode > 0 {
+			errObj["status"] = payErr.StatusCode
+		}
 		errObj["message"] = payErr.Message
 		if payErr.Endpoint != "" {
 			errObj["endpoint"] = payErr.Endpoint
@@ -1184,10 +1186,6 @@ func suggestionForPaymentError(e *api.PaymentError) string {
 	case api.ErrCodePaymentUnconfirmed:
 		return ""
 	default:
-		// A server error does not say what happened to the payment.
-		if e.StatusCode >= 500 {
-			return ""
-		}
 		return "Run `laevitas agent balance` to inspect credits or `laevitas agent quote` to purchase more."
 	}
 }

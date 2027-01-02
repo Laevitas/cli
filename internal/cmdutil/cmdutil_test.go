@@ -213,7 +213,7 @@ func TestOpenPaymentDoesNotSuggestBuyingCredits(t *testing.T) {
 		suggest bool
 	}{
 		{&api.PaymentError{StatusCode: 409, CodeStr: api.ErrCodePaymentUnconfirmed}, false},
-		{&api.PaymentError{StatusCode: 503, CodeStr: api.ErrCodePaymentRejected}, false},
+		{&api.PaymentError{CodeStr: api.ErrCodePaymentUnconfirmed}, false},
 		{&api.PaymentError{StatusCode: 402, CodeStr: api.ErrCodePaymentRejected}, true},
 	} {
 		var buf bytes.Buffer
