@@ -513,6 +513,10 @@ func humanDuration(d time.Duration) string {
 
 // ─── Terminal width and truncation ──────────────────────────────────────────
 
+// TerminalWidth is the width to lay text out for, or 0 when nothing should be cut or
+// wrapped: output to a pipe or file, or --wide.
+func TerminalWidth() int { return getTerminalWidth() }
+
 func getTerminalWidth() int {
 	if WidthOverride == 0 {
 		return 0 // --wide: no truncation
