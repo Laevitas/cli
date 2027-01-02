@@ -8,10 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
+	"github.com/laevitas/cli/internal/termtext"
 	"github.com/laevitas/cli/internal/version"
 )
 
@@ -313,32 +313,10 @@ type tokenResponse struct {
 	ErrorDescription string `json:"error_description"`
 }
 
-var (
-	ansiOSCRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	ansiCSIRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-)
-
-// SanitizeTerminalText removes ANSI escape sequences and ASCII control characters
-// from untrusted remote strings (e.g. OAuth error/error_description) before display.
+// SanitizeTerminalText makes an untrusted remote string (e.g. OAuth
+// error/error_description) safe to display on one line.
 func SanitizeTerminalText(s string) string {
-	if s == "" {
-		return ""
-	}
-	s = ansiOSCRe.ReplaceAllString(s, "")
-	s = ansiCSIRe.ReplaceAllString(s, "")
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r == '\t' || r == '\n' || r == '\r' {
-			b.WriteByte(' ')
-			continue
-		}
-		if r < 0x20 || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return strings.TrimSpace(b.String())
+	return termtext.Line(s)
 }
 
 func userAgent() string {
