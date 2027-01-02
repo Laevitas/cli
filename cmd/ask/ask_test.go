@@ -681,6 +681,11 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 
 				backendHits := 0
 				backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/.well-known/oauth-authorization-server" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"scopes_supported":["read","mcp:tools","offline_access"]}`))
+						return
+					}
 					backendHits++
 					w.WriteHeader(http.StatusOK)
 				}))
@@ -719,6 +724,66 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 				stored, loadErr := oauth.LoadToken(backendServer.URL)
 				if loadErr != nil || stored.AccessToken != "valid-prod-access-no-ask" || stored.Scope != tc.scope {
 					t.Fatalf("stored OAuth session must be preserved: err=%v stored=%+v", loadErr, stored)
+				}
+			})
+		}
+	})
+
+	t.Run("OAuth session without ask scope suggests signing in again once the login server offers it", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			storedScope    string
+			refreshedScope string
+			wantBackend    int
+		}{
+			{"stored sign-in", "read offline_access", "", 0},
+			{"sign-in renewed after the backend refused it", "read ask offline_access", "read offline_access", 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+				t.Setenv("LAEVITAS_ACCESS_TOKEN", "")
+				t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
+
+				backendHits := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/.well-known/oauth-authorization-server":
+						_, _ = w.Write([]byte(`{"scopes_supported":["read","mcp:tools","ask","offline_access"]}`))
+					case "/oauth/token":
+						_, _ = fmt.Fprintf(w, `{"access_token":"renewed","refresh_token":"renewed-refresh","token_type":"Bearer","expires_in":3600,"scope":%q}`, tc.refreshedScope)
+					default:
+						backendHits++
+						w.WriteHeader(http.StatusUnauthorized)
+					}
+				}))
+				defer server.Close()
+
+				if err := oauth.SaveToken(&oauth.Token{
+					Origin:       server.URL,
+					ClientID:     oauth.DefaultClientID,
+					AccessToken:  "older-sign-in",
+					RefreshToken: "older-refresh",
+					Scope:        tc.storedScope,
+					ExpiresAt:    time.Now().UTC().Add(1 * time.Hour),
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				_, err := Run(context.Background(), Options{
+					Question:    "hello",
+					BackendURL:  server.URL,
+					OAuthOrigin: server.URL,
+				})
+				var cliErr *cmdutil.CLIError
+				if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskAuthRequired || cliErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("expected 403 ASK_AUTH_REQUIRED, got %v", err)
+				}
+				if !strings.Contains(cliErr.Suggestion, "Run `laevitas login` again") {
+					t.Fatalf("expected a hint to sign in again, got %q", cliErr.Suggestion)
+				}
+				if backendHits != tc.wantBackend {
+					t.Fatalf("expected %d backend calls, got %d", tc.wantBackend, backendHits)
 				}
 			})
 		}
