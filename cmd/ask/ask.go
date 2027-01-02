@@ -24,6 +24,7 @@ import (
 	"github.com/laevitas/cli/internal/config"
 	"github.com/laevitas/cli/internal/oauth"
 	"github.com/laevitas/cli/internal/output"
+	"github.com/laevitas/cli/internal/termtext"
 	"github.com/laevitas/cli/internal/version"
 )
 
@@ -888,7 +889,7 @@ func (c *askClient) createSession(ctx context.Context, agentID string, explicitA
 			Message: "Assistant session creation returned no session ID.",
 		}
 	}
-	return id, nil
+	return termtext.Line(id), nil
 }
 
 func (c *askClient) sendMessageAndStream(
@@ -947,15 +948,15 @@ func (c *askClient) sendMessageAndStream(
 		if err := json.Unmarshal(body, &direct); err != nil {
 			return nil, &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: "Invalid JSON response from assistant."}
 		}
-		res.RunID = direct.RunID
+		res.RunID = termtext.Line(direct.RunID)
 		res.Answer = SanitizeAnswerText(firstNonEmpty(direct.Answer, direct.Text))
 		if direct.Status != "" {
-			res.Status = direct.Status
+			res.Status = termtext.Line(direct.Status)
 		} else {
 			res.Status = "done"
 		}
 		for _, link := range direct.PanelLinks {
-			res.PanelLinks = appendUnique(res.PanelLinks, link)
+			res.PanelLinks = appendUnique(res.PanelLinks, appLink(c.backendURL, link))
 		}
 		if !jsonOutput && res.Answer != "" {
 			fmt.Fprintln(out, res.Answer)
@@ -998,13 +999,13 @@ func (c *askClient) sendMessageAndStream(
 
 		switch ev {
 		case "run.started":
-			if v := firstNonEmpty(strField(obj, "run_id"), strField(obj, "id")); v != "" {
+			if v := firstNonEmpty(lineField(obj, "run_id"), lineField(obj, "id")); v != "" {
 				res.RunID = v
 			}
-			if v := strField(obj, "agent_id"); v != "" {
+			if v := lineField(obj, "agent_id"); v != "" {
 				res.AgentID = v
 			}
-			if v := strField(obj, "session_id"); v != "" {
+			if v := lineField(obj, "session_id"); v != "" {
 				res.SessionID = v
 			}
 
@@ -1034,7 +1035,7 @@ func (c *askClient) sendMessageAndStream(
 
 		case "tool.finished":
 			callID := strField(obj, "call_id")
-			status := firstNonEmpty(strField(obj, "status"), "completed")
+			status := firstNonEmpty(lineField(obj, "status"), "completed")
 			if idx, ok := stepByCall[callID]; ok && callID != "" && idx < len(res.Steps) {
 				res.Steps[idx].Status = status
 			} else {
@@ -1045,7 +1046,7 @@ func (c *askClient) sendMessageAndStream(
 			}
 
 		case "dashboard.ops":
-			for _, link := range extractPanelLinks(obj) {
+			for _, link := range extractPanelLinks(c.backendURL, obj) {
 				res.PanelLinks = appendUnique(res.PanelLinks, link)
 			}
 
@@ -1059,15 +1060,15 @@ func (c *askClient) sendMessageAndStream(
 
 		case "run.finished":
 			sawRunFinished = true
-			if v := strField(obj, "run_id"); v != "" {
+			if v := lineField(obj, "run_id"); v != "" {
 				res.RunID = v
 			}
-			if v := strField(obj, "status"); v != "" {
+			if v := lineField(obj, "status"); v != "" {
 				res.Status = v
 			} else if res.Status == "" {
 				res.Status = "done"
 			}
-			for _, link := range extractPanelLinks(obj) {
+			for _, link := range extractPanelLinks(c.backendURL, obj) {
 				res.PanelLinks = appendUnique(res.PanelLinks, link)
 			}
 			if answerBuf.Len() == 0 {
@@ -1148,35 +1149,35 @@ func (c *askClient) sendMessageAndStream(
 
 // ─── Sanitization (never leak private definition/ontology tool names or IDs) ─
 
-var privateIDPattern = regexp.MustCompile(`\b(?:metric|conflict|issue):[A-Za-z0-9_.:/-]+\b`)
+var privateIDPattern = regexp.MustCompile(`(?i)\b(?:metric|conflict|issue):[A-Za-z0-9_.:/-]+\b`)
 var ontologyWordPattern = regexp.MustCompile(`(?i)\bontolog(?:y|ies|ical)\b`)
 
 // SanitizeStep maps any internal definition/schema lookup tool strictly to
 // "Checking definitions" with no detail, and ensures raw tool names or private
 // identifiers never leak into CLI output.
 func SanitizeStep(rawName, rawLabel, rawDetail string) (string, string) {
+	rawName, rawLabel, rawDetail = termtext.Line(rawName), termtext.Line(rawLabel), termtext.Line(rawDetail)
 	if isDefinitionStep(rawName, rawLabel, rawDetail) {
 		return "Checking definitions", ""
 	}
-	label := strings.TrimSpace(rawLabel)
+	label := rawLabel
 	if label == "" {
 		// Never expose raw tool names when a friendly label is missing.
 		label = "Working"
 	}
 	label = sanitizeText(label)
-	detail := sanitizeText(strings.TrimSpace(rawDetail))
+	detail := sanitizeText(rawDetail)
 	return label, detail
 }
 
-// SanitizeAnswerText scrubs any accidental internal metric/conflict IDs from text.
+// SanitizeAnswerText leaves readable text only, without internal metric/conflict IDs.
 func SanitizeAnswerText(s string) string {
 	return sanitizeText(s)
 }
 
 func sanitizeText(s string) string {
-	if s == "" {
-		return s
-	}
+	// First: the patterns below expect clean text.
+	s = termtext.Clean(s)
 	s = privateIDPattern.ReplaceAllString(s, "")
 	s = ontologyWordPattern.ReplaceAllString(s, "definitions")
 	return s
@@ -1230,8 +1231,9 @@ func mapHTTPError(status int, body []byte, wwwAuth string) *cmdutil.CLIError {
 		msg = errStr
 	}
 	if msg == "" {
-		msg = strings.TrimSpace(string(body))
+		msg = string(body)
 	}
+	msg = strings.TrimSpace(SanitizeAnswerText(msg))
 	if len(msg) > 400 {
 		msg = msg[:400]
 	}
@@ -1337,6 +1339,7 @@ func mapHTTPError(status int, body []byte, wwwAuth string) *cmdutil.CLIError {
 }
 
 func mapStreamError(code, msg string) *cmdutil.CLIError {
+	msg = SanitizeAnswerText(msg)
 	combined := strings.ToLower(code + " " + msg)
 	switch {
 	case strings.Contains(combined, "unauth") || strings.Contains(combined, "token"):
@@ -1391,14 +1394,33 @@ func writeAskJSON(w io.Writer, res *AskResult) error {
 
 // ─── Small helpers ──────────────────────────────────────────────────────────
 
-func extractPanelLinks(obj map[string]any) []string {
+const appOrigin, devAppOrigin = "https://app.laevitas.ch", "https://app.devitas.ch"
+
+// appLink returns link as an address of the Laevitas app, or "" when it leads anywhere else.
+// A path of the app gets the origin that belongs to the backend.
+func appLink(backendURL, link string) string {
+	u, err := url.Parse(termtext.Line(link))
+	if err != nil || u.User != nil || u.Opaque != "" {
+		return ""
+	}
+	if u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//") {
+		origin := appOrigin
+		if b, err := url.Parse(backendURL); err == nil && strings.EqualFold(b.Hostname(), "be.devitas.ch") {
+			origin = devAppOrigin
+		}
+		return origin + u.String()
+	}
+	if origin := u.Scheme + "://" + strings.ToLower(u.Host); origin != appOrigin && origin != devAppOrigin {
+		return ""
+	}
+	return u.String()
+}
+
+func extractPanelLinks(backendURL string, obj map[string]any) []string {
 	var links []string
 	addStr := func(v any) {
 		if s, ok := v.(string); ok {
-			s = strings.TrimSpace(s)
-			if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "/") {
-				links = appendUnique(links, s)
-			}
+			links = appendUnique(links, appLink(backendURL, s))
 		}
 	}
 	for _, key := range []string{"url", "panel_url", "desk_url", "link", "href"} {
@@ -1457,6 +1479,11 @@ func strField(m map[string]any, key string) string {
 		return ""
 	}
 	return s
+}
+
+// lineField is strField for what is printed or kept as one line.
+func lineField(m map[string]any, key string) string {
+	return termtext.Line(strField(m, key))
 }
 
 func firstNonEmpty(vals ...string) string {

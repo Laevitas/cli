@@ -860,3 +860,51 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 		}
 	})
 }
+
+func TestAskCleansServerTextAndLinks(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+
+	const osc, csi, format = `\u001b]0;x\u0007`, `\u009b2K\r`, `\u202e`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "refused") {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprint(w, "down\x1b]0;title\x07")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			`{"type":"run.started","run_id":"run-1` + csi + `"}`,
+			`{"type":"tool.started","call_id":"c1","label":"Reading\nLinks:` + csi + `","detail":"BTC` + osc + `"}`,
+			`{"type":"dashboard.ops","ops":[{"url":"https://other.example/"},{"url":"https://app.laevitas.ch.other.example/"},{"url":"https://app.laevitas.ch@other.example/"},{"url":"//other.example"},{"url":"mailto:a@other.example"},{"url":"/desks/d1?panel=p1"}]}`,
+			// One sequence split over two pieces.
+			`{"type":"text.delta","text":"Funding is 0.01 %\u001b]8;;https://other"}`,
+			`{"type":"text.delta","text":".example\u001b\\ here` + osc + format + ` from met\u200bric:perp.funding."}`,
+			`{"type":"run.finished","run_id":"run-1","status":"done` + csi + `"}`,
+		} {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+		}
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	res, err := Run(context.Background(), Options{Question: "q", SessionID: "s1", BackendURL: server.URL, Out: &stdout, ErrOut: &stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := stderr.String(), "· Reading Links: (BTC)...\n"; got != want {
+		t.Errorf("steps = %q, want %q", got, want)
+	}
+	want := "Funding is 0.01 % here from .\n\nLinks:\n  - https://app.laevitas.ch/desks/d1?panel=p1\n"
+	if got := stdout.String(); got != want {
+		t.Errorf("answer = %q, want %q", got, want)
+	}
+	if res.RunID != "run-1" || res.Status != "done" {
+		t.Errorf("ids were not cleaned: %+v", res)
+	}
+
+	_, err = Run(context.Background(), Options{Question: "q", SessionID: "refused", BackendURL: server.URL, Out: &stdout, ErrOut: &stderr})
+	if err == nil || err.Error() != "down" {
+		t.Errorf("error message = %q", err)
+	}
+}
