@@ -158,8 +158,8 @@ func runWatch(args []string) error {
 
 				data, fetchErr := client.Get(endpoint, params)
 
-				// The next refresh would sign a new payment while this one may be charged.
-				if isUnconfirmedPayment(fetchErr) {
+				// The next refresh would sign a new payment, whatever became of this one.
+				if isPaymentError(fetchErr) {
 					watchExit()
 					return fetchErr
 				}
@@ -191,9 +191,9 @@ func runWatch(args []string) error {
 	}
 }
 
-func isUnconfirmedPayment(err error) bool {
+func isPaymentError(err error) bool {
 	var payErr *api.PaymentError
-	return errors.As(err, &payErr) && payErr.Code() == api.ErrCodePaymentUnconfirmed
+	return errors.As(err, &payErr)
 }
 
 // resolveWatchCommand walks the cobra command tree to find the API endpoint

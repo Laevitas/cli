@@ -1141,7 +1141,7 @@ func (c *Client) buildPaymentErrorMessage(statusCode int, body []byte, walletAdd
 	default:
 		if statusCode >= http.StatusInternalServerError {
 			if parsed.Message != "" {
-				return fmt.Sprintf("Request failed (HTTP %d): %s", statusCode, parsed.Message)
+				return fmt.Sprintf("Request failed (HTTP %d): %s\n  Check your wallet before you pay again.", statusCode, parsed.Message)
 			}
 			return fmt.Sprintf("Request failed (HTTP %d) after your payment was sent. It may have been charged. Do not pay again before you have checked your wallet.\n  Wallet: %s", statusCode, walletAddr)
 		}

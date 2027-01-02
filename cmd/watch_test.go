@@ -7,18 +7,21 @@ import (
 	"github.com/laevitas/cli/internal/api"
 )
 
-func TestWatchStopsOnlyForAPaymentThatIsNotConfirmed(t *testing.T) {
+func TestWatchStopsOnlyForAPaymentError(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		want bool
 	}{
 		{nil, false},
 		{fmt.Errorf("offline"), false},
-		{&api.PaymentError{StatusCode: 402, CodeStr: api.ErrCodePaymentRejected}, false},
+		{&api.APIError{StatusCode: 503}, false},
+		{&api.NetworkError{Err: fmt.Errorf("offline")}, false},
+		{&api.PaymentError{StatusCode: 402, CodeStr: api.ErrCodePaymentRejected}, true},
+		{&api.PaymentError{StatusCode: 404, CodeStr: api.ErrCodePaymentRejected}, true},
 		{&api.PaymentError{StatusCode: 409, CodeStr: api.ErrCodePaymentUnconfirmed}, true},
 	} {
-		if got := isUnconfirmedPayment(tc.err); got != tc.want {
-			t.Errorf("isUnconfirmedPayment(%v) = %v, want %v", tc.err, got, tc.want)
+		if got := isPaymentError(tc.err); got != tc.want {
+			t.Errorf("isPaymentError(%v) = %v, want %v", tc.err, got, tc.want)
 		}
 	}
 }

@@ -609,7 +609,7 @@ func TestPaymentThatIsNotConfirmedIsNotCalledFailed(t *testing.T) {
 	}{
 		{"still being confirmed", http.StatusConflict, `{"error":"Payment not confirmed","message":"` + text + `"}`, ErrCodePaymentUnconfirmed, text},
 		{"without a text", http.StatusConflict, `{}`, ErrCodePaymentUnconfirmed, "Your payment is still being confirmed. Do not pay again."},
-		{"server error", http.StatusServiceUnavailable, `{"message":"` + text + `"}`, ErrCodePaymentUnconfirmed, "Request failed (HTTP 503): " + text},
+		{"server error", http.StatusServiceUnavailable, `{"message":"` + text + `"}`, ErrCodePaymentUnconfirmed, "Request failed (HTTP 503): " + text + "\n  Check your wallet before you pay again."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payments := 0
