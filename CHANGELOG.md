@@ -9,6 +9,12 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+### Fixed
+
+- `laevitas ask` no longer drops spaces and line breaks between parts of an answer.
+- Joined emoji and Persian or Hindi words in an answer print correctly again.
+- Links with spaces are printed as one address, and ids in `-o json` contain readable text only.
+
 ## [0.15.4] — 2027-01-02
 
 ### Fixed

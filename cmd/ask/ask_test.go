@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -906,5 +907,42 @@ func TestAskCleansServerTextAndLinks(t *testing.T) {
 	_, err = Run(context.Background(), Options{Question: "q", SessionID: "refused", BackendURL: server.URL, Out: &stdout, ErrOut: &stderr})
 	if err == nil || err.Error() != "down" {
 		t.Errorf("error message = %q", err)
+	}
+}
+
+func TestAskKeepsBlankPiecesAndCleansIDs(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, piece := range []string{"Hello", " ", "world.", `\n\n`, "- one", `\n`, "- two"} {
+			_, _ = fmt.Fprintf(w, "event: text.delta\ndata: {\"text\":\"%s\"}\n\n", piece)
+		}
+		_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"status\":\"done\"}\n\n")
+	}))
+	defer server.Close()
+	saveAskState(askLocalState{LastSessionID: "s1\u009b2J", AgentID: "a1\u202e", BackendURL: server.URL})
+
+	res, err := Run(context.Background(), Options{Question: "q", FollowUp: true, BackendURL: server.URL, JSONOutput: true, Out: io.Discard, ErrOut: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Hello world.\n\n- one\n- two" {
+		t.Errorf("answer = %q", res.Answer)
+	}
+	if res.SessionID != "s1" || res.AgentID != "a1" {
+		t.Errorf("ids = %q, %q", res.SessionID, res.AgentID)
+	}
+}
+
+func TestAppLinkIsOneAddress(t *testing.T) {
+	for link, want := range map[string]string{
+		"/desks/d1?panel=p 1 https://other.example/": "https://app.laevitas.ch/desks/d1?panel=p%201%20https://other.example/",
+		"https://app.laevitas.ch/a b?q=é\u200dé#x y": "https://app.laevitas.ch/a%20b?q=%C3%A9%C3%A9#x%20y",
+		"/chats/s1?a=1&b=%20":                        "https://app.laevitas.ch/chats/s1?a=1&b=%20",
+	} {
+		if got := appLink("https://be.laevitas.ch", link); got != want {
+			t.Errorf("appLink(%q) = %q, want %q", link, got, want)
+		}
 	}
 }

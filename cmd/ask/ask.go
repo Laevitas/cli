@@ -3,6 +3,7 @@ package ask
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -275,6 +276,9 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 		}
 		sessionID = createdID
 	}
+
+	// Ids come from flags, a file or the server, and are printed again.
+	sessionID, agentID = termtext.Line(sessionID), termtext.Line(agentID)
 
 	// 3. Send message and stream SSE events
 	res, err := c.sendMessageAndStream(ctx, sessionID, agentID, opts.Question, opts.JSONOutput, opts.Out, opts.ErrOut)
@@ -889,7 +893,7 @@ func (c *askClient) createSession(ctx context.Context, agentID string, explicitA
 			Message: "Assistant session creation returned no session ID.",
 		}
 	}
-	return termtext.Line(id), nil
+	return id, nil
 }
 
 func (c *askClient) sendMessageAndStream(
@@ -1053,10 +1057,8 @@ func (c *askClient) sendMessageAndStream(
 		case "text.delta":
 			// Buffer deltas and sanitize the reassembled answer before printing on
 			// run.finished so private tokens split across chunk boundaries can never leak.
-			chunk := firstNonEmpty(strField(obj, "text"), strField(obj, "delta"), strField(obj, "content"))
-			if chunk != "" {
-				answerBuf.WriteString(chunk)
-			}
+			// A piece may be only a space or a line break.
+			answerBuf.WriteString(cmp.Or(strField(obj, "text"), strField(obj, "delta"), strField(obj, "content")))
 
 		case "run.finished":
 			sawRunFinished = true
@@ -1396,6 +1398,8 @@ func writeAskJSON(w io.Writer, res *AskResult) error {
 
 const appOrigin, devAppOrigin = "https://app.laevitas.ch", "https://app.devitas.ch"
 
+var notPrintableASCII = regexp.MustCompile(`[^!-~]+`)
+
 // appLink returns link as an address of the Laevitas app, or "" when it leads anywhere else.
 // A path of the app gets the origin that belongs to the backend.
 func appLink(backendURL, link string) string {
@@ -1403,6 +1407,8 @@ func appLink(backendURL, link string) string {
 	if err != nil || u.User != nil || u.Opaque != "" {
 		return ""
 	}
+	// Left as it is, a space in the query would end the address there.
+	u.RawQuery = notPrintableASCII.ReplaceAllStringFunc(u.RawQuery, url.PathEscape)
 	if u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//") {
 		origin := appOrigin
 		if b, err := url.Parse(backendURL); err == nil && strings.EqualFold(b.Hostname(), "be.devitas.ch") {
