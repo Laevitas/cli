@@ -1134,7 +1134,9 @@ func PrintErrorEnvelope(p *output.Printer, err error) {
 		}
 	case errors.As(err, &payErr):
 		errObj["code"] = payErr.Code()
-		errObj["status"] = payErr.StatusCode
+		if payErr.StatusCode > 0 {
+			errObj["status"] = payErr.StatusCode
+		}
 		errObj["message"] = payErr.Message
 		if payErr.Endpoint != "" {
 			errObj["endpoint"] = payErr.Endpoint
@@ -1181,6 +1183,8 @@ func suggestionForPaymentError(e *api.PaymentError) string {
 		return "Run `laevitas wallet init --generate`, `laevitas wallet set-key 0x<hex>`, or set LAEVITAS_API_KEY."
 	case api.ErrCodeInsufficientBalance:
 		return "Fund the configured wallet with USDC on Base mainnet, or use `laevitas agent balance` to check prepaid credits."
+	case api.ErrCodePaymentUnconfirmed:
+		return ""
 	default:
 		return "Run `laevitas agent balance` to inspect credits or `laevitas agent quote` to purchase more."
 	}

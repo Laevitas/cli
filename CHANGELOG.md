@@ -15,6 +15,14 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 - Joined emoji and Persian or Hindi words in an answer print correctly again.
 - Links with spaces are printed as one address, and ids in `-o json` contain readable text only.
 
+## [0.15.4] — 2027-01-02
+
+### Fixed
+
+- A payment that is still being confirmed is no longer called failed. The message says so and carries the payment reference, `-o json` uses the new code `PAYMENT_UNCONFIRMED` and does not suggest buying more credits.
+- After a payment was sent, a server error, a dropped connection, a timeout or an answer that cannot be read is reported as `PAYMENT_UNCONFIRMED` too (before: `PAYMENT_REJECTED` or `NETWORK_ERROR`).
+- `laevitas watch` stops at any payment error, instead of sending another payment with the next refresh. Refreshes without a payment are repeated as before.
+
 ## [0.15.3] — 2027-01-02
 
 ### Security

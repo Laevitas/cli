@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/laevitas/cli/internal/api"
@@ -203,5 +204,22 @@ func TestPrintErrorEnvelopeEmitsSuggestionAndWrapVerificationMeta(t *testing.T) 
 	}
 	if len(flowEnv.Meta.WithheldFields) != 1 || flowEnv.Meta.WithheldFields[0] != "bad_col" {
 		t.Fatalf("unexpected flow withheld_fields: %+v", flowEnv.Meta.WithheldFields)
+	}
+}
+
+func TestOpenPaymentDoesNotSuggestBuyingCredits(t *testing.T) {
+	for _, tc := range []struct {
+		err     *api.PaymentError
+		suggest bool
+	}{
+		{&api.PaymentError{StatusCode: 409, CodeStr: api.ErrCodePaymentUnconfirmed}, false},
+		{&api.PaymentError{CodeStr: api.ErrCodePaymentUnconfirmed}, false},
+		{&api.PaymentError{StatusCode: 402, CodeStr: api.ErrCodePaymentRejected}, true},
+	} {
+		var buf bytes.Buffer
+		PrintErrorEnvelope(&output.Printer{Format: output.FormatJSON, Writer: &buf}, tc.err)
+		if got := strings.Contains(buf.String(), "agent quote"); got != tc.suggest {
+			t.Errorf("HTTP %d: suggests buying = %v, want %v", tc.err.StatusCode, got, tc.suggest)
+		}
 	}
 }
