@@ -19,18 +19,23 @@ func send(w http.ResponseWriter, events ...string) {
 	w.(http.Flusher).Flush()
 }
 
+// withoutCost is a backend that does not tell what an answer cost.
+func withoutCost(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/credits") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		handler(w, r)
+	}
+}
+
 // askAgainst runs one question against a backend that answers as handler does.
 func askAgainst(t *testing.T, opts Options, handler http.HandlerFunc) (*AskResult, string, error) {
 	t.Helper()
 	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
 	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/credits") { // the cost of the answer: not told here
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		handler(w, r)
-	}))
+	server := httptest.NewServer(withoutCost(handler))
 	defer server.Close()
 	var out bytes.Buffer
 	opts.Question, opts.SessionID, opts.BackendURL, opts.Out = "q", "s1", server.URL, &out

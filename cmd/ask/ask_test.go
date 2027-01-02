@@ -26,7 +26,7 @@ func TestAskSSEStreamingSanitizationPanelLinksAndJSONEnvelope(t *testing.T) {
 	t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
 
 	sessionCalls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withoutCost(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer user-dashboard-jwt" {
 			t.Errorf("unexpected Authorization header: %q", r.Header.Get("Authorization"))
 		}
@@ -146,7 +146,7 @@ func TestAskFollowUpReusesSavedSession(t *testing.T) {
 	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
 
 	var hitPath string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(withoutCost(func(w http.ResponseWriter, r *http.Request) {
 		hitPath = r.URL.Path
 		if r.Method == http.MethodPost && r.URL.Path == "/assistant/sessions/sess-prev/messages" {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -281,6 +281,9 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 	})
 
 	t.Run("EOF without run.finished fails cleanly without clobbering saved session", func(t *testing.T) {
+		delays := resumeDelays
+		resumeDelays = nil // here it must give up, without waiting
+		defer func() { resumeDelays = delays }()
 		t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
 		t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
 
@@ -846,7 +849,7 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 		t.Setenv("LAEVITAS_INTERNAL_TOKEN", "")
 
 		var gotEscapedPath string
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := httptest.NewServer(withoutCost(func(w http.ResponseWriter, r *http.Request) {
 			gotEscapedPath = r.URL.EscapedPath()
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"run_id\":\"r-esc\",\"status\":\"done\",\"text\":\"Escaped OK\"}\n\n")
