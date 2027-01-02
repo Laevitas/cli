@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -197,21 +198,8 @@ func validateBackendURL(raw string) (string, error) {
 	return cleaned, nil
 }
 
-// Run executes the `laevitas ask` workflow end-to-end.
-func Run(ctx context.Context, opts Options) (*AskResult, error) {
-	if strings.TrimSpace(opts.Question) == "" {
-		return nil, &cmdutil.CLIError{
-			CodeStr:    cmdutil.ErrCodeInvalidArgs,
-			Message:    "question must not be empty",
-			Suggestion: `laevitas ask "What is BTC perp funding right now?"`,
-		}
-	}
-	if opts.Out == nil {
-		opts.Out = os.Stdout
-	}
-	if opts.ErrOut == nil {
-		opts.ErrOut = os.Stderr
-	}
+// connect finds the backend and the sign-in to use with it.
+func connect(ctx context.Context, opts Options) (*askClient, error) {
 	backendURL, err := validateBackendURL(resolveBackendURL(opts.BackendURL))
 	if err != nil {
 		return nil, err
@@ -241,10 +229,31 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 		return nil, err
 	}
 
-	c := &askClient{
+	return &askClient{
 		backendURL: backendURL,
 		httpClient: httpClient,
 		auth:       auth,
+	}, nil
+}
+
+// Run executes the `laevitas ask` workflow end-to-end.
+func Run(ctx context.Context, opts Options) (*AskResult, error) {
+	if strings.TrimSpace(opts.Question) == "" {
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeInvalidArgs,
+			Message:    "question must not be empty",
+			Suggestion: `laevitas ask "What is BTC perp funding right now?"`,
+		}
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.ErrOut == nil {
+		opts.ErrOut = os.Stderr
+	}
+	c, err := connect(ctx, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	sessionID := strings.TrimSpace(opts.SessionID)
@@ -252,7 +261,7 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 
 	// 1. Follow-up session resolution
 	if sessionID == "" && opts.FollowUp {
-		if st, ok := loadAskState(backendURL); ok && st.LastSessionID != "" {
+		if st, ok := loadAskState(c.backendURL); ok && st.LastSessionID != "" {
 			if agentID == "" || st.AgentID == "" || st.AgentID == agentID {
 				sessionID = st.LastSessionID
 				if agentID == "" {
@@ -293,9 +302,6 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 		sessionID = createdID
 	}
 
-	// Ids come from flags, a file or the server, and are printed again.
-	sessionID, agentID = termtext.Line(sessionID), termtext.Line(agentID)
-
 	// 3. Send message and stream SSE events
 	res, err := c.sendMessageAndStream(ctx, sessionID, agentID, opts)
 	if err != nil {
@@ -304,13 +310,7 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 
 	// Persist session state only after the message run succeeds so failed
 	// auth/plan/network attempts never overwrite a working saved session.
-	saveAskState(askLocalState{
-		LastSessionID: res.SessionID,
-		AgentID:       res.AgentID,
-		BackendURL:    backendURL,
-		UpdatedAt:     time.Now().UTC(),
-	})
-
+	c.remember(res)
 	return res, nil
 }
 
@@ -436,7 +436,7 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 		tok, err := oauth.RefreshAccessToken(ctx, oauthOrigin, httpClient, false)
 		if err == nil && tok != nil && strings.TrimSpace(tok.AccessToken) != "" {
 			if strings.TrimSpace(tok.Scope) != "" && !oauth.HasScope(tok.Scope, "ask") {
-				return nil, askUnavailableError(http.StatusForbidden)
+				return nil, missingAskScopeError(ctx, oauthOrigin, httpClient)
 			}
 			return &userAuth{
 				accessToken:  tok.AccessToken,
@@ -497,6 +497,19 @@ func askUnavailableError(status int) *cmdutil.CLIError {
 		StatusCode: status,
 		Message:    askUnavailableMessage,
 	}
+}
+
+// missingAskScopeError explains a sign-in without the assistant: either the login
+// server does not offer it yet, or the sign-in is older than the offer.
+func missingAskScopeError(ctx context.Context, oauthOrigin string, httpClient *http.Client) *cmdutil.CLIError {
+	err := askUnavailableError(http.StatusForbidden)
+	err.Message = "The assistant is not available in the command line tool yet."
+	err.Suggestion = "Use it in the app: " + appOrigin
+	if meta, _ := oauth.Discover(ctx, oauthOrigin, httpClient); meta != nil && slices.Contains(meta.ScopesSupported, "ask") {
+		err.Message = "Your sign-in does not include the assistant yet."
+		err.Suggestion = "Sign in again with `laevitas login`."
+	}
+	return err
 }
 
 func askAuthRequiredError(msg string) *cmdutil.CLIError {
@@ -636,6 +649,16 @@ func loadAskState(backendURL string) (askLocalState, bool) {
 		return askLocalState{}, false
 	}
 	return st, true
+}
+
+// remember makes the chat of res the one that --follow-up continues.
+func (c *askClient) remember(res *AskResult) {
+	saveAskState(askLocalState{
+		LastSessionID: res.SessionID,
+		AgentID:       res.AgentID,
+		BackendURL:    c.backendURL,
+		UpdatedAt:     time.Now().UTC(),
+	})
 }
 
 func saveAskState(st askLocalState) {
@@ -797,99 +820,125 @@ func (c *askClient) send(ctx context.Context, method, path string, body any, acc
 	return resp, nil
 }
 
-func (c *askClient) fetchLatestSession(ctx context.Context) (string, string, error) {
-	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/sessions?channel=cli&limit=1", nil, jsonBody)
-	if err != nil {
-		return "", "", err
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-
-	// Fallback for older backends that do not yet accept `channel` as a query filter.
-	if resp.StatusCode == http.StatusBadRequest {
-		resp, err = c.doRequest(ctx, http.MethodGet, "/assistant/sessions?limit=1", nil, jsonBody)
-		if err != nil {
-			return "", "", err
-		}
-		body, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-	}
-
-	if resp.StatusCode == http.StatusNotFound {
-		return "", "", askUnavailableError(http.StatusNotFound)
-	}
-	if resp.StatusCode >= 400 {
-		return "", "", mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
-	}
-	type sessItem struct {
-		ID      string `json:"id"`
-		AgentID string `json:"agent_id"`
-	}
-	var direct []sessItem
-	if json.Unmarshal(body, &direct) == nil && len(direct) > 0 {
-		return direct[0].ID, direct[0].AgentID, nil
-	}
-	var wrapped struct {
-		Sessions []sessItem `json:"sessions"`
-		Data     []sessItem `json:"data"`
-	}
-	if json.Unmarshal(body, &wrapped) == nil {
-		if len(wrapped.Sessions) > 0 {
-			return wrapped.Sessions[0].ID, wrapped.Sessions[0].AgentID, nil
-		}
-		if len(wrapped.Data) > 0 {
-			return wrapped.Data[0].ID, wrapped.Data[0].AgentID, nil
-		}
-	}
-	return "", "", nil
+// Agent is one of the user's assistants.
+type Agent struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Role      string `json:"role,omitempty"`
+	IsDefault bool   `json:"is_default"`
 }
 
-func (c *askClient) resolveDefaultAgent(ctx context.Context) (string, error) {
-	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/agents", nil, jsonBody)
+// Chat is one conversation in the list of chats.
+type Chat struct {
+	ID             string    `json:"id"`
+	AgentID        string    `json:"agent_id"`
+	Title          string    `json:"title"`
+	Channel        string    `json:"channel,omitempty"`
+	Status         string    `json:"status,omitempty"`
+	LastActivityAt time.Time `json:"last_activity_at"`
+}
+
+// oneLine is SanitizeAnswerText for a name or a title.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(SanitizeAnswerText(s)), " ")
+}
+
+// getList reads {key: [...]}, {"data": [...]} or a bare list into items.
+func (c *askClient) getList(ctx context.Context, path, key string, items any) error {
+	resp, err := c.doRequest(ctx, http.MethodGet, path, nil, jsonBody)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode == http.StatusNotFound {
-		return "", askUnavailableError(http.StatusNotFound)
+		return askUnavailableError(http.StatusNotFound)
 	}
 	if resp.StatusCode >= 400 {
-		return "", mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
+		return mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
 	}
+	var wrapped map[string]json.RawMessage
+	if err == nil && json.Unmarshal(body, &wrapped) == nil {
+		body = wrapped[key]
+		if body == nil {
+			body = wrapped["data"]
+		}
+		if body == nil {
+			return nil
+		}
+	}
+	if err == nil {
+		err = json.Unmarshal(body, items)
+	}
+	if err != nil {
+		return &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: "The assistant sent a list that could not be read."}
+	}
+	return nil
+}
 
-	type agentItem struct {
-		ID        string `json:"id"`
-		IsDefault bool   `json:"is_default"`
-		Default   bool   `json:"default"`
+func (c *askClient) chats(ctx context.Context, query url.Values) ([]Chat, error) {
+	chats := []Chat{}
+	if err := c.getList(ctx, "/assistant/sessions?"+query.Encode(), "sessions", &chats); err != nil {
+		return nil, err
 	}
-	var list []agentItem
-	if json.Unmarshal(body, &list) != nil {
-		var wrapped struct {
-			Agents []agentItem `json:"agents"`
-			Data   []agentItem `json:"data"`
-		}
-		if json.Unmarshal(body, &wrapped) == nil {
-			if len(wrapped.Agents) > 0 {
-				list = wrapped.Agents
-			} else {
-				list = wrapped.Data
-			}
-		}
+	for i := range chats {
+		chat := &chats[i]
+		chat.ID, chat.AgentID = termtext.Line(chat.ID), termtext.Line(chat.AgentID)
+		chat.Channel, chat.Status = termtext.Line(chat.Channel), termtext.Line(chat.Status)
+		chat.Title = oneLine(chat.Title)
 	}
-	if len(list) == 0 {
-		return "", &cmdutil.CLIError{
+	return chats, nil
+}
+
+func (c *askClient) agents(ctx context.Context) ([]Agent, error) {
+	var agents []Agent
+	if err := c.getList(ctx, "/assistant/agents", "agents", &agents); err != nil {
+		return nil, err
+	}
+	if len(agents) == 0 {
+		return nil, &cmdutil.CLIError{
 			CodeStr:    cmdutil.ErrCodeAskStreamError,
 			Message:    "No assistant agents found for your account.",
 			Suggestion: "Create or initialize an assistant agent in https://app.laevitas.ch/workspace or pass --agent <id>.",
 		}
 	}
-	for _, a := range list {
-		if (a.IsDefault || a.Default) && a.ID != "" {
-			return a.ID, nil
+	for i := range agents {
+		agent := &agents[i]
+		agent.ID, agent.Name, agent.Role = termtext.Line(agent.ID), oneLine(agent.Name), oneLine(agent.Role)
+	}
+	return agents, nil
+}
+
+func defaultAgent(agents []Agent) Agent {
+	for _, agent := range agents {
+		if agent.IsDefault {
+			return agent
 		}
 	}
-	return list[0].ID, nil
+	return agents[0]
+}
+
+func (c *askClient) fetchLatestSession(ctx context.Context) (string, string, error) {
+	latest := url.Values{"channel": {"cli"}, "limit": {"1"}}
+	chats, err := c.chats(ctx, latest)
+	// Fallback for older backends that do not yet accept `channel` as a query filter.
+	var refused *cmdutil.CLIError
+	if errors.As(err, &refused) && refused.StatusCode == http.StatusBadRequest {
+		latest.Del("channel")
+		chats, err = c.chats(ctx, latest)
+	}
+	if err != nil || len(chats) == 0 {
+		return "", "", err
+	}
+	return chats[0].ID, chats[0].AgentID, nil
+}
+
+func (c *askClient) resolveDefaultAgent(ctx context.Context) (string, error) {
+	agents, err := c.agents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return defaultAgent(agents).ID, nil
 }
 
 func (c *askClient) createSession(ctx context.Context, agentID string, explicitAgent bool) (string, error) {
@@ -948,6 +997,8 @@ func (c *askClient) createSession(ctx context.Context, agentID string, explicitA
 }
 
 func (c *askClient) sendMessageAndStream(ctx context.Context, sessionID, agentID string, opts Options) (*AskResult, error) {
+	// Ids come from flags, a file or the server, and are printed again.
+	sessionID, agentID = termtext.Line(sessionID), termtext.Line(agentID)
 	idempotencyKey, err := newUUIDv4()
 	if err != nil {
 		return nil, &cmdutil.CLIError{
@@ -1222,14 +1273,18 @@ func writeAskJSON(w io.Writer, res *AskResult) error {
 	if res.PanelLinks == nil {
 		res.PanelLinks = []string{}
 	}
-	dataBytes, err := json.Marshal(res)
+	return writeJSON(w, "laevitas ask", res)
+}
+
+func writeJSON(w io.Writer, command string, data any) error {
+	dataBytes, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
 	var raw bytes.Buffer
 	raw.WriteString(`{"success":true,"data":`)
 	raw.Write(dataBytes)
-	raw.WriteString(`,"meta":{"command":"laevitas ask","channel":"cli"}}`)
+	raw.WriteString(`,"meta":{"command":"` + command + `","channel":"cli"}}`)
 
 	var indented bytes.Buffer
 	if err := json.Indent(&indented, raw.Bytes(), "", "  "); err != nil {

@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"github.com/laevitas/cli/cmd/ask"
 	"github.com/laevitas/cli/cmd/config"
 	"github.com/laevitas/cli/cmd/dash"
 	"github.com/laevitas/cli/cmd/update"
@@ -11,6 +12,7 @@ import (
 )
 
 func registerPlatformCommands() {
+	rootCmd.AddCommand(ask.ChatCmd)
 	rootCmd.AddCommand(config.Cmd)
 	rootCmd.AddCommand(wallet.Cmd)
 	rootCmd.AddCommand(update.Cmd)

@@ -669,11 +669,14 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 
 	t.Run("OAuth session without ask scope fails immediately without backend HTTP calls or login loop", func(t *testing.T) {
 		for _, tc := range []struct {
-			name  string
-			scope string
+			name    string
+			scope   string
+			offered string // by the login server
+			want    string
 		}{
-			{"native CLI prod scope", "read offline_access"},
-			{"browser terminal prod scope", "read"},
+			{"native CLI prod scope", "read offline_access", "", "The assistant is not available in the command line tool yet."},
+			{"browser terminal prod scope", "read", `"read"`, "The assistant is not available in the command line tool yet."},
+			{"signed in before the assistant was offered", "read offline_access", `"read","ask"`, "Your sign-in does not include the assistant yet."},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
@@ -682,6 +685,11 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 
 				backendHits := 0
 				backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/.well-known/oauth-authorization-server" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(w, `{"issuer":"http://%s","scopes_supported":[%s]}`, r.Host, tc.offered)
+						return
+					}
 					backendHits++
 					w.WriteHeader(http.StatusOK)
 				}))
@@ -707,12 +715,12 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 				if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskUnavailable || cliErr.StatusCode != http.StatusForbidden {
 					t.Fatalf("expected 403 ASK_UNAVAILABLE, got %v", err)
 				}
-				if cliErr.Message != "The assistant isn't available on this account yet." {
+				if cliErr.Message != tc.want {
 					t.Fatalf("unexpected message: %q", cliErr.Message)
 				}
-				combined := strings.ToLower(cliErr.Message + " " + cliErr.Suggestion)
-				if strings.Contains(combined, "log in again") || strings.Contains(combined, "laevitas login") {
-					t.Fatalf("missing ask scope error must not suggest logging in again: msg=%q suggestion=%q", cliErr.Message, cliErr.Suggestion)
+				helps := strings.Contains(tc.offered, "ask")
+				if strings.Contains(cliErr.Suggestion, "laevitas login") != helps {
+					t.Fatalf("signing in again must be suggested only when it helps: msg=%q suggestion=%q", cliErr.Message, cliErr.Suggestion)
 				}
 				if backendHits != 0 {
 					t.Fatalf("expected 0 backend HTTP calls when stored OAuth token lacks ask scope, got %d", backendHits)
