@@ -1,7 +1,6 @@
 package ask
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -14,10 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/laevitas/cli/internal/browser"
 	"github.com/laevitas/cli/internal/cmdutil"
@@ -52,6 +54,10 @@ type AskResult struct {
 	Steps      []AskStep `json:"steps"`
 	PanelLinks []string  `json:"panel_links"`
 	Status     string    `json:"status"`
+	// Approvals wait for the user's yes or no. Nothing of them is done yet.
+	Approvals []Approval `json:"approvals,omitempty"`
+	// CreditsUsed is missing when the server does not tell.
+	CreditsUsed *int64 `json:"credits_used,omitempty"`
 }
 
 // Options controls a single `laevitas ask` execution.
@@ -63,9 +69,14 @@ type Options struct {
 	BackendURL  string
 	OAuthOrigin string
 	JSONOutput  bool
-	HTTPClient  *http.Client
-	Out         io.Writer
-	ErrOut      io.Writer
+	Width       int             // of the terminal; 0 prints the answer's Markdown as it is
+	Live        bool            // ErrOut is a terminal that can show the running time
+	Stop        <-chan struct{} // closed when the user wants the answer stopped
+	// Confirm asks the person at the keyboard. nil: nobody is there, so nothing is approved.
+	Confirm    func(prompt string) (string, error)
+	HTTPClient *http.Client
+	Out        io.Writer
+	ErrOut     io.Writer
 }
 
 type storedSession struct {
@@ -93,12 +104,18 @@ var Cmd = &cobra.Command{
 	Use:   `ask "<question>"`,
 	Short: "Ask your Laevitas AI analyst a market question",
 	Long: `Send a natural-language question to your Laevitas AI assistant via the
-Laevitas backend and stream the verified response in your terminal.
+Laevitas backend. You see each step and the time that has passed while it works,
+then the checked answer. Ctrl+C stops the answer, also on the server, so that it
+uses no more credits.
 
 Authentication uses your unified Laevitas OAuth login (` + "`laevitas login`" + ` or
 ` + "`laevitas login --device`" + `) with automatic token refresh, falling back to
 LAEVITAS_ACCESS_TOKEN or legacy ~/.config/laevitas/session.json. API keys and
 internal service tokens are never used by this command.
+
+When the agent wants to create or change an alert or automation, it asks you first.
+Without a terminal or with -o json nothing is approved: the request is returned
+with how to answer it.
 
 Use --follow-up to continue your most recent CLI conversation, or --session to
 target a specific conversation ID. Pass -o json for a structured envelope.`,
@@ -119,6 +136,17 @@ target a specific conversation ID. Pass -o json for a structured envelope.`,
 
 		backendURL := resolveBackendURL(askFlags.BackendURL)
 		printer := cmdutil.MustPrinter()
+		stop, release := StopOnInterrupt()
+		release = sync.OnceFunc(release)
+		defer release()
+		var confirm func(string) (string, error)
+		if printer.Format != output.FormatJSON && cmdutil.RequireTTY("approvals", "") == nil {
+			typed := keyboard(cmd.OutOrStdout())
+			confirm = func(prompt string) (string, error) {
+				release() // here Ctrl+C leaves; the request goes on waiting
+				return typed(prompt)
+			}
+		}
 
 		res, err := Run(cmd.Context(), Options{
 			Question:   question,
@@ -127,6 +155,10 @@ target a specific conversation ID. Pass -o json for a structured envelope.`,
 			FollowUp:   askFlags.FollowUp,
 			BackendURL: backendURL,
 			JSONOutput: printer.Format == output.FormatJSON,
+			Width:      output.TerminalWidth(),
+			Live:       printer.Format != output.FormatJSON && term.IsTerminal(int(os.Stderr.Fd())),
+			Stop:       stop,
+			Confirm:    confirm,
 			Out:        cmd.OutOrStdout(),
 			ErrOut:     cmd.ErrOrStderr(),
 		})
@@ -134,6 +166,13 @@ target a specific conversation ID. Pass -o json for a structured envelope.`,
 			return err
 		}
 
+		if res.Status == statusStopped {
+			return &cmdutil.CLIError{
+				CodeStr:    cmdutil.ErrCodeAskStopped,
+				Message:    "The answer was stopped.",
+				Suggestion: "Ask again in the same chat with --follow-up.",
+			}
+		}
 		if printer.Format == output.FormatJSON {
 			return writeAskJSON(cmd.OutOrStdout(), res)
 		}
@@ -180,21 +219,8 @@ func validateBackendURL(raw string) (string, error) {
 	return cleaned, nil
 }
 
-// Run executes the `laevitas ask` workflow end-to-end.
-func Run(ctx context.Context, opts Options) (*AskResult, error) {
-	if strings.TrimSpace(opts.Question) == "" {
-		return nil, &cmdutil.CLIError{
-			CodeStr:    cmdutil.ErrCodeInvalidArgs,
-			Message:    "question must not be empty",
-			Suggestion: `laevitas ask "What is BTC perp funding right now?"`,
-		}
-	}
-	if opts.Out == nil {
-		opts.Out = os.Stdout
-	}
-	if opts.ErrOut == nil {
-		opts.ErrOut = os.Stderr
-	}
+// connect finds the backend and the sign-in to use with it.
+func connect(ctx context.Context, opts Options) (*askClient, error) {
 	backendURL, err := validateBackendURL(resolveBackendURL(opts.BackendURL))
 	if err != nil {
 		return nil, err
@@ -212,8 +238,8 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{
-			// Long timeout to accommodate streaming assistant responses.
-			Timeout:       5 * time.Minute,
+			// No limit for the whole answer: turn.read ends a stream that falls silent,
+			// and doRequest limits everything that is not a stream.
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
@@ -224,10 +250,31 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 		return nil, err
 	}
 
-	c := &askClient{
+	return &askClient{
 		backendURL: backendURL,
 		httpClient: httpClient,
 		auth:       auth,
+	}, nil
+}
+
+// Run executes the `laevitas ask` workflow end-to-end.
+func Run(ctx context.Context, opts Options) (*AskResult, error) {
+	if strings.TrimSpace(opts.Question) == "" {
+		return nil, &cmdutil.CLIError{
+			CodeStr:    cmdutil.ErrCodeInvalidArgs,
+			Message:    "question must not be empty",
+			Suggestion: `laevitas ask "What is BTC perp funding right now?"`,
+		}
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.ErrOut == nil {
+		opts.ErrOut = os.Stderr
+	}
+	c, err := connect(ctx, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	sessionID := strings.TrimSpace(opts.SessionID)
@@ -235,7 +282,7 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 
 	// 1. Follow-up session resolution
 	if sessionID == "" && opts.FollowUp {
-		if st, ok := loadAskState(backendURL); ok && st.LastSessionID != "" {
+		if st, ok := loadAskState(c.backendURL); ok && st.LastSessionID != "" {
 			if agentID == "" || st.AgentID == "" || st.AgentID == agentID {
 				sessionID = st.LastSessionID
 				if agentID == "" {
@@ -277,20 +324,14 @@ func Run(ctx context.Context, opts Options) (*AskResult, error) {
 	}
 
 	// 3. Send message and stream SSE events
-	res, err := c.sendMessageAndStream(ctx, sessionID, agentID, opts.Question, opts.JSONOutput, opts.Out, opts.ErrOut)
+	res, err := c.sendMessageAndStream(ctx, sessionID, agentID, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	// Persist session state only after the message run succeeds so failed
 	// auth/plan/network attempts never overwrite a working saved session.
-	saveAskState(askLocalState{
-		LastSessionID: res.SessionID,
-		AgentID:       res.AgentID,
-		BackendURL:    backendURL,
-		UpdatedAt:     time.Now().UTC(),
-	})
-
+	c.remember(res)
 	return res, nil
 }
 
@@ -301,6 +342,7 @@ type userAuth struct {
 	refreshToken string
 	fromEnv      bool
 	fromOAuth    bool
+	scope        string // what the sign-in may do, "" when not known
 	oauthOrigin  string
 	refreshed    bool
 }
@@ -416,12 +458,13 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 		tok, err := oauth.RefreshAccessToken(ctx, oauthOrigin, httpClient, false)
 		if err == nil && tok != nil && strings.TrimSpace(tok.AccessToken) != "" {
 			if strings.TrimSpace(tok.Scope) != "" && !oauth.HasScope(tok.Scope, "ask") {
-				return nil, askUnavailableError(http.StatusForbidden)
+				return nil, missingAskScopeError(ctx, oauthOrigin, httpClient)
 			}
 			return &userAuth{
 				accessToken:  tok.AccessToken,
 				refreshToken: tok.RefreshToken,
 				fromOAuth:    true,
+				scope:        tok.Scope,
 				oauthOrigin:  tok.Origin,
 			}, nil
 		}
@@ -477,6 +520,24 @@ func askUnavailableError(status int) *cmdutil.CLIError {
 		StatusCode: status,
 		Message:    askUnavailableMessage,
 	}
+}
+
+// missingAskScopeError explains a sign-in without the assistant: either the login
+// server does not offer it yet, or the sign-in is older than the offer.
+func missingAskScopeError(ctx context.Context, oauthOrigin string, httpClient *http.Client) *cmdutil.CLIError {
+	err := askUnavailableError(http.StatusForbidden)
+	err.Message = "The assistant is not available in the command line tool yet."
+	err.Suggestion = "Use it in the app: " + appOrigin
+	if offersScope(ctx, oauthOrigin, httpClient, "ask") {
+		err.Message = "Your sign-in does not include the assistant yet."
+		err.Suggestion = "Sign in again with `laevitas login`."
+	}
+	return err
+}
+
+func offersScope(ctx context.Context, oauthOrigin string, httpClient *http.Client, scope string) bool {
+	meta, _ := oauth.Discover(ctx, oauthOrigin, httpClient)
+	return meta != nil && slices.Contains(meta.ScopesSupported, scope)
 }
 
 func askAuthRequiredError(msg string) *cmdutil.CLIError {
@@ -541,6 +602,8 @@ func writeStoredSession(s *storedSession) error {
 }
 
 func refreshSession(ctx context.Context, httpClient *http.Client, backendURL, refreshToken string) (*storedSession, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	payload, _ := json.Marshal(map[string]string{"refresh_token": refreshToken})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, backendURL+"/auth/refresh", bytes.NewReader(payload))
 	if err != nil {
@@ -616,6 +679,16 @@ func loadAskState(backendURL string) (askLocalState, bool) {
 	return st, true
 }
 
+// remember makes the chat of res the one that --follow-up continues.
+func (c *askClient) remember(res *AskResult) {
+	saveAskState(askLocalState{
+		LastSessionID: res.SessionID,
+		AgentID:       res.AgentID,
+		BackendURL:    c.backendURL,
+		UpdatedAt:     time.Now().UTC(),
+	})
+}
+
 func saveAskState(st askLocalState) {
 	if browser.Enabled || st.LastSessionID == "" {
 		return
@@ -633,6 +706,25 @@ func saveAskState(st askLocalState) {
 
 // ─── Backend client ─────────────────────────────────────────────────────────
 
+// What a request accepts.
+const (
+	jsonBody    = "application/json"
+	eventStream = "text/event-stream, application/json"
+)
+
+const requestTimeout = time.Minute
+
+// limitedBody ends the time limit of its request once it has been read.
+type limitedBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b limitedBody) Close() error {
+	defer b.cancel()
+	return b.ReadCloser.Close()
+}
+
 type askClient struct {
 	backendURL string
 	httpClient *http.Client
@@ -640,6 +732,20 @@ type askClient struct {
 }
 
 func (c *askClient) doRequest(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
+	if accept != jsonBody {
+		return c.send(ctx, method, path, body, accept)
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	resp, err := c.send(ctx, method, path, body, accept)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = limitedBody{resp.Body, cancel}
+	return resp, nil
+}
+
+func (c *askClient) send(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
 	var encoded []byte
 	if body != nil {
 		var err error
@@ -742,104 +848,119 @@ func (c *askClient) doRequest(ctx context.Context, method, path string, body any
 	return resp, nil
 }
 
-func (c *askClient) fetchLatestSession(ctx context.Context) (string, string, error) {
-	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/sessions?channel=cli&limit=1", nil, "application/json")
-	if err != nil {
-		return "", "", err
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-
-	// Fallback for older backends that do not yet accept `channel` as a query filter.
-	if resp.StatusCode == http.StatusBadRequest {
-		resp, err = c.doRequest(ctx, http.MethodGet, "/assistant/sessions?limit=1", nil, "application/json")
-		if err != nil {
-			return "", "", err
-		}
-		body, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-	}
-
-	if resp.StatusCode == http.StatusNotFound {
-		return "", "", askUnavailableError(http.StatusNotFound)
-	}
-	if resp.StatusCode >= 400 {
-		return "", "", mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
-	}
-	type sessItem struct {
-		ID      string `json:"id"`
-		AgentID string `json:"agent_id"`
-	}
-	var direct []sessItem
-	if json.Unmarshal(body, &direct) == nil && len(direct) > 0 {
-		return direct[0].ID, direct[0].AgentID, nil
-	}
-	var wrapped struct {
-		Sessions []sessItem `json:"sessions"`
-		Data     []sessItem `json:"data"`
-	}
-	if json.Unmarshal(body, &wrapped) == nil {
-		if len(wrapped.Sessions) > 0 {
-			return wrapped.Sessions[0].ID, wrapped.Sessions[0].AgentID, nil
-		}
-		if len(wrapped.Data) > 0 {
-			return wrapped.Data[0].ID, wrapped.Data[0].AgentID, nil
-		}
-	}
-	return "", "", nil
+// Agent is one of the user's assistants.
+type Agent struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Role      string `json:"role,omitempty"`
+	IsDefault bool   `json:"is_default"`
 }
 
-func (c *askClient) resolveDefaultAgent(ctx context.Context) (string, error) {
-	resp, err := c.doRequest(ctx, http.MethodGet, "/assistant/agents", nil, "application/json")
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode == http.StatusNotFound {
-		return "", askUnavailableError(http.StatusNotFound)
-	}
-	if resp.StatusCode >= 400 {
-		return "", mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
-	}
+// Chat is one conversation in the list of chats.
+type Chat struct {
+	ID             string    `json:"id"`
+	AgentID        string    `json:"agent_id"`
+	Title          string    `json:"title"`
+	Channel        string    `json:"channel,omitempty"`
+	Status         string    `json:"status,omitempty"`
+	LastActivityAt time.Time `json:"last_activity_at"`
+}
 
-	type agentItem struct {
-		ID        string `json:"id"`
-		IsDefault bool   `json:"is_default"`
-		Default   bool   `json:"default"`
+// oneLine is SanitizeAnswerText for a name or a title.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(SanitizeAnswerText(s)), " ")
+}
+
+// getList reads {key: [...]}, {"data": [...]} or a bare list into items.
+func (c *askClient) getList(ctx context.Context, path, key string, items any) error {
+	var body json.RawMessage
+	if err := c.getJSON(ctx, path, &body); err != nil {
+		return err
 	}
-	var list []agentItem
-	if json.Unmarshal(body, &list) != nil {
-		var wrapped struct {
-			Agents []agentItem `json:"agents"`
-			Data   []agentItem `json:"data"`
+	var wrapped map[string]json.RawMessage
+	if json.Unmarshal(body, &wrapped) == nil {
+		body = wrapped[key]
+		if body == nil {
+			body = wrapped["data"]
 		}
-		if json.Unmarshal(body, &wrapped) == nil {
-			if len(wrapped.Agents) > 0 {
-				list = wrapped.Agents
-			} else {
-				list = wrapped.Data
-			}
+		if body == nil {
+			return nil
 		}
 	}
-	if len(list) == 0 {
-		return "", &cmdutil.CLIError{
+	if err := json.Unmarshal(body, items); err != nil {
+		return &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: "The assistant sent a list that could not be read."}
+	}
+	return nil
+}
+
+func (c *askClient) chats(ctx context.Context, query url.Values) ([]Chat, error) {
+	chats := []Chat{}
+	if err := c.getList(ctx, "/assistant/sessions?"+query.Encode(), "sessions", &chats); err != nil {
+		return nil, err
+	}
+	for i := range chats {
+		chat := &chats[i]
+		chat.ID, chat.AgentID = termtext.Line(chat.ID), termtext.Line(chat.AgentID)
+		chat.Channel, chat.Status = termtext.Line(chat.Channel), termtext.Line(chat.Status)
+		chat.Title = oneLine(chat.Title)
+	}
+	return chats, nil
+}
+
+func (c *askClient) agents(ctx context.Context) ([]Agent, error) {
+	var agents []Agent
+	if err := c.getList(ctx, "/assistant/agents", "agents", &agents); err != nil {
+		return nil, err
+	}
+	if len(agents) == 0 {
+		return nil, &cmdutil.CLIError{
 			CodeStr:    cmdutil.ErrCodeAskStreamError,
 			Message:    "No assistant agents found for your account.",
 			Suggestion: "Create or initialize an assistant agent in https://app.laevitas.ch/workspace or pass --agent <id>.",
 		}
 	}
-	for _, a := range list {
-		if (a.IsDefault || a.Default) && a.ID != "" {
-			return a.ID, nil
+	for i := range agents {
+		agent := &agents[i]
+		agent.ID, agent.Name, agent.Role = termtext.Line(agent.ID), oneLine(agent.Name), oneLine(agent.Role)
+	}
+	return agents, nil
+}
+
+func defaultAgent(agents []Agent) Agent {
+	for _, agent := range agents {
+		if agent.IsDefault {
+			return agent
 		}
 	}
-	return list[0].ID, nil
+	return agents[0]
+}
+
+func (c *askClient) fetchLatestSession(ctx context.Context) (string, string, error) {
+	latest := url.Values{"channel": {"cli"}, "limit": {"1"}}
+	chats, err := c.chats(ctx, latest)
+	// Fallback for older backends that do not yet accept `channel` as a query filter.
+	var refused *cmdutil.CLIError
+	if errors.As(err, &refused) && refused.StatusCode == http.StatusBadRequest {
+		latest.Del("channel")
+		chats, err = c.chats(ctx, latest)
+	}
+	if err != nil || len(chats) == 0 {
+		return "", "", err
+	}
+	return chats[0].ID, chats[0].AgentID, nil
+}
+
+func (c *askClient) resolveDefaultAgent(ctx context.Context) (string, error) {
+	agents, err := c.agents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return defaultAgent(agents).ID, nil
 }
 
 func (c *askClient) createSession(ctx context.Context, agentID string, explicitAgent bool) (string, error) {
 	payload := map[string]any{"agent_id": agentID, "channel": "cli"}
-	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions", payload, "application/json")
+	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions", payload, jsonBody)
 	if err != nil {
 		return "", err
 	}
@@ -848,7 +969,7 @@ func (c *askClient) createSession(ctx context.Context, agentID string, explicitA
 
 	// Fallback for backends that have not yet upgraded to accept `channel` on session creation.
 	if resp.StatusCode == http.StatusBadRequest {
-		resp, err = c.doRequest(ctx, http.MethodPost, "/assistant/sessions", map[string]any{"agent_id": agentID}, "application/json")
+		resp, err = c.doRequest(ctx, http.MethodPost, "/assistant/sessions", map[string]any{"agent_id": agentID}, jsonBody)
 		if err != nil {
 			return "", err
 		}
@@ -889,15 +1010,35 @@ func (c *askClient) createSession(ctx context.Context, agentID string, explicitA
 			Message: "Assistant session creation returned no session ID.",
 		}
 	}
-	return termtext.Line(id), nil
+	return id, nil
 }
 
-func (c *askClient) sendMessageAndStream(
-	ctx context.Context,
-	sessionID, agentID, question string,
-	jsonOutput bool,
-	out, errOut io.Writer,
-) (*AskResult, error) {
+// sendMessageAndStream prints the answer to a message and, where the server tells it, its cost.
+func (c *askClient) sendMessageAndStream(ctx context.Context, sessionID, agentID string, opts Options) (*AskResult, error) {
+	res, err := c.answer(ctx, sessionID, agentID, opts)
+	if err != nil {
+		return nil, err
+	}
+	if !opts.JSONOutput {
+		defer func() { c.askForEach(ctx, res.Approvals, opts) }()
+	}
+	if res.RunID == "" {
+		return res, nil
+	}
+	res.CreditsUsed = c.answerCost(ctx, res.RunID)
+	if res.CreditsUsed != nil && !opts.JSONOutput {
+		unit := "credits"
+		if *res.CreditsUsed == 1 {
+			unit = "credit"
+		}
+		fmt.Fprintf(opts.ErrOut, "\nThis answer cost %s %s.\n", thousands(*res.CreditsUsed), unit)
+	}
+	return res, nil
+}
+
+func (c *askClient) answer(ctx context.Context, sessionID, agentID string, opts Options) (*AskResult, error) {
+	// Ids come from flags, a file or the server, and are printed again.
+	sessionID, agentID = termtext.Line(sessionID), termtext.Line(agentID)
 	idempotencyKey, err := newUUIDv4()
 	if err != nil {
 		return nil, &cmdutil.CLIError{
@@ -906,245 +1047,45 @@ func (c *askClient) sendMessageAndStream(
 		}
 	}
 	payload := map[string]any{
-		"text":            question,
+		"text":            opts.Question,
 		"idempotency_key": idempotencyKey,
 		"context": map[string]any{
 			"channel": "cli",
 		},
 	}
 
-	resp, err := c.doRequest(ctx, http.MethodPost, "/assistant/sessions/"+url.PathEscape(sessionID)+"/messages", payload, "text/event-stream, application/json")
+	t := &turn{
+		client:     c,
+		res:        &AskResult{SessionID: sessionID, AgentID: agentID, Steps: []AskStep{}, PanelLinks: []string{}},
+		progress:   &progress{out: opts.ErrOut, live: opts.Live},
+		stepByCall: map[string]int{},
+	}
+	if !opts.JSONOutput {
+		t.page = &page{out: opts.Out, width: opts.Width, backendURL: c.backendURL}
+	}
+	select {
+	case <-opts.Stop: // before anything was sent
+		t.res.Status = statusStopped
+		return t.res, nil
+	default:
+	}
+	if opts.Stop != nil {
+		done := make(chan struct{})
+		defer close(done)
+		auth := *c.auth
+		go t.stopWhenAsked(ctx, opts.Stop, done, askClient{backendURL: c.backendURL, httpClient: c.httpClient, auth: &auth})
+	}
+	endProgress := t.progress.run()
+	err = t.follow(ctx, func(ctx context.Context) (*http.Response, error) {
+		return c.doRequest(ctx, http.MethodPost, "/assistant/sessions/"+url.PathEscape(sessionID)+"/messages", payload, eventStream)
+	})
+	endProgress()
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
-	}
-
-	res := &AskResult{
-		SessionID:  sessionID,
-		AgentID:    agentID,
-		Steps:      []AskStep{},
-		PanelLinks: []string{},
-	}
-
-	// Handle direct JSON response gracefully if backend responded non-streaming.
-	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(contentType, "application/json") && !strings.Contains(contentType, "text/event-stream") {
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		if readErr != nil {
-			return nil, &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: fmt.Sprintf("Reading response: %s", readErr)}
-		}
-		var direct struct {
-			RunID      string   `json:"run_id"`
-			Answer     string   `json:"answer"`
-			Text       string   `json:"text"`
-			Status     string   `json:"status"`
-			PanelLinks []string `json:"panel_links"`
-		}
-		if err := json.Unmarshal(body, &direct); err != nil {
-			return nil, &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: "Invalid JSON response from assistant."}
-		}
-		res.RunID = termtext.Line(direct.RunID)
-		res.Answer = SanitizeAnswerText(firstNonEmpty(direct.Answer, direct.Text))
-		if direct.Status != "" {
-			res.Status = termtext.Line(direct.Status)
-		} else {
-			res.Status = "done"
-		}
-		for _, link := range direct.PanelLinks {
-			res.PanelLinks = appendUnique(res.PanelLinks, appLink(c.backendURL, link))
-		}
-		if !jsonOutput && res.Answer != "" {
-			fmt.Fprintln(out, res.Answer)
-		}
-		return res, nil
-	}
-
-	// Parse SSE stream
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-
-	var (
-		eventName      string
-		dataLines      []string
-		answerBuf      strings.Builder
-		stepByCall     = map[string]int{}
-		sawRunFinished bool
-	)
-
-	dispatch := func() error {
-		if len(dataLines) == 0 && eventName == "" {
-			return nil
-		}
-		rawData := strings.Join(dataLines, "\n")
-		ev := strings.TrimSpace(eventName)
-		eventName = ""
-		dataLines = nil
-
-		if strings.TrimSpace(rawData) == "" || strings.TrimSpace(rawData) == "[DONE]" {
-			return nil
-		}
-
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(rawData), &obj); err != nil {
-			return nil
-		}
-		if ev == "" {
-			ev = firstNonEmpty(strField(obj, "event"), strField(obj, "type"))
-		}
-
-		switch ev {
-		case "run.started":
-			if v := firstNonEmpty(lineField(obj, "run_id"), lineField(obj, "id")); v != "" {
-				res.RunID = v
-			}
-			if v := lineField(obj, "agent_id"); v != "" {
-				res.AgentID = v
-			}
-			if v := lineField(obj, "session_id"); v != "" {
-				res.SessionID = v
-			}
-
-		case "tool.started":
-			callID := strField(obj, "call_id")
-			rawName := strField(obj, "name")
-			rawLabel := strField(obj, "label")
-			rawDetail := strField(obj, "detail")
-			label, detail := SanitizeStep(rawName, rawLabel, rawDetail)
-			step := AskStep{
-				Label:  label,
-				Detail: detail,
-				Status: "running",
-			}
-			idx := len(res.Steps)
-			res.Steps = append(res.Steps, step)
-			if callID != "" {
-				stepByCall[callID] = idx
-			}
-			if !jsonOutput {
-				if detail != "" {
-					fmt.Fprintf(errOut, "· %s (%s)...\n", label, detail)
-				} else {
-					fmt.Fprintf(errOut, "· %s...\n", label)
-				}
-			}
-
-		case "tool.finished":
-			callID := strField(obj, "call_id")
-			status := firstNonEmpty(lineField(obj, "status"), "completed")
-			if idx, ok := stepByCall[callID]; ok && callID != "" && idx < len(res.Steps) {
-				res.Steps[idx].Status = status
-			} else {
-				rawName := strField(obj, "name")
-				rawLabel := strField(obj, "label")
-				label, _ := SanitizeStep(rawName, rawLabel, "")
-				res.Steps = append(res.Steps, AskStep{Label: label, Status: status})
-			}
-
-		case "dashboard.ops":
-			for _, link := range extractPanelLinks(c.backendURL, obj) {
-				res.PanelLinks = appendUnique(res.PanelLinks, link)
-			}
-
-		case "text.delta":
-			// Buffer deltas and sanitize the reassembled answer before printing on
-			// run.finished so private tokens split across chunk boundaries can never leak.
-			chunk := firstNonEmpty(strField(obj, "text"), strField(obj, "delta"), strField(obj, "content"))
-			if chunk != "" {
-				answerBuf.WriteString(chunk)
-			}
-
-		case "run.finished":
-			sawRunFinished = true
-			if v := lineField(obj, "run_id"); v != "" {
-				res.RunID = v
-			}
-			if v := lineField(obj, "status"); v != "" {
-				res.Status = v
-			} else if res.Status == "" {
-				res.Status = "done"
-			}
-			for _, link := range extractPanelLinks(c.backendURL, obj) {
-				res.PanelLinks = appendUnique(res.PanelLinks, link)
-			}
-			if answerBuf.Len() == 0 {
-				if finalTxt := firstNonEmpty(strField(obj, "text"), strField(obj, "answer")); finalTxt != "" {
-					answerBuf.WriteString(finalTxt)
-				}
-			}
-
-		case "error":
-			code := strField(obj, "code")
-			msg := firstNonEmpty(strField(obj, "message"), strField(obj, "error"), "Assistant stream returned an error.")
-			return mapStreamError(code, msg)
-		}
-		return nil
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if err := dispatch(); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			// SSE heartbeat comment (e.g. ": ping")
-			continue
-		}
-		if strings.HasPrefix(line, "event:") {
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			// Per the SSE spec, remove only a single optional leading space after "data:".
-			dataLines = append(dataLines, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
-			continue
-		}
-	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return nil, &cmdutil.CLIError{
-			CodeStr:    cmdutil.ErrCodeAskStreamError,
-			Message:    fmt.Sprintf("Assistant stream interrupted: %s", err),
-			Suggestion: "Retry with --session " + sessionID + " or --follow-up.",
-		}
-	}
-	if err := dispatch(); err != nil {
-		return nil, err
-	}
-
-	if !sawRunFinished {
-		return nil, &cmdutil.CLIError{
-			CodeStr:    cmdutil.ErrCodeAskStreamError,
-			Message:    "Assistant stream ended before completion",
-			Suggestion: "Retry with --session " + sessionID + " or --follow-up.",
-		}
-	}
-
-	res.Answer = SanitizeAnswerText(answerBuf.String())
-
-	if !jsonOutput {
-		if res.Answer != "" {
-			fmt.Fprint(out, res.Answer)
-			if !strings.HasSuffix(res.Answer, "\n") {
-				fmt.Fprintln(out)
-			}
-		}
-		if len(res.PanelLinks) > 0 {
-			fmt.Fprintln(out)
-			fmt.Fprintln(out, "Links:")
-			for _, link := range res.PanelLinks {
-				fmt.Fprintf(out, "  - %s\n", link)
-			}
-		}
-	}
-
-	return res, nil
+	t.showLinks()
+	t.res.Approvals = c.waiting(ctx, sessionID, t.requests)
+	return t.res, nil
 }
 
 // ─── Sanitization (never leak private definition/ontology tool names or IDs) ─
@@ -1373,14 +1314,18 @@ func writeAskJSON(w io.Writer, res *AskResult) error {
 	if res.PanelLinks == nil {
 		res.PanelLinks = []string{}
 	}
-	dataBytes, err := json.Marshal(res)
+	return writeJSON(w, "laevitas ask", res)
+}
+
+func writeJSON(w io.Writer, command string, data any) error {
+	dataBytes, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
 	var raw bytes.Buffer
 	raw.WriteString(`{"success":true,"data":`)
 	raw.Write(dataBytes)
-	raw.WriteString(`,"meta":{"command":"laevitas ask","channel":"cli"}}`)
+	raw.WriteString(`,"meta":{"command":"` + command + `","channel":"cli"}}`)
 
 	var indented bytes.Buffer
 	if err := json.Indent(&indented, raw.Bytes(), "", "  "); err != nil {
@@ -1396,6 +1341,8 @@ func writeAskJSON(w io.Writer, res *AskResult) error {
 
 const appOrigin, devAppOrigin = "https://app.laevitas.ch", "https://app.devitas.ch"
 
+var notPrintableASCII = regexp.MustCompile(`[^!-~]+`)
+
 // appLink returns link as an address of the Laevitas app, or "" when it leads anywhere else.
 // A path of the app gets the origin that belongs to the backend.
 func appLink(backendURL, link string) string {
@@ -1403,6 +1350,8 @@ func appLink(backendURL, link string) string {
 	if err != nil || u.User != nil || u.Opaque != "" {
 		return ""
 	}
+	// Left as it is, a space in the query would end the address there.
+	u.RawQuery = notPrintableASCII.ReplaceAllStringFunc(u.RawQuery, url.PathEscape)
 	if u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//") {
 		origin := appOrigin
 		if b, err := url.Parse(backendURL); err == nil && strings.EqualFold(b.Hostname(), "be.devitas.ch") {

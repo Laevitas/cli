@@ -49,7 +49,7 @@ func init() {
 		{"login", "Sign in with the configured Base wallet; no payment", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Login(ctx) }},
 		{"account", "Inspect your wallet identity and paid entitlement", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Account(ctx) }},
 		{"claim", "Claim free starter credits after verifying your wallet (once per wallet)", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Claim(ctx) }},
-		{"balance", "Read your current credit balance without spending", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Balance(ctx) }},
+		{"balance", "Read the credits of this wallet without spending (laevitas credits shows your account too)", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Balance(ctx) }},
 		{"logout", "Revoke the management session on this device", func(ctx context.Context, c *agentclient.Client) (map[string]any, error) { return c.Logout(ctx) }},
 	}
 	for _, read := range reads {

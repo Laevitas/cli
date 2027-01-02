@@ -9,6 +9,28 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+### Added
+
+- `laevitas chat`: a conversation with your agents that stays open. `/agent` chooses an agent, `/new` starts a new chat, `/chats` and `/open` go on with an earlier one, also one from the app.
+- `laevitas credits` shows your credits, what each kind pays for and whether API requests may use them: for the account you are signed in to, your API key and your wallet. Inside a chat: `/credits`.
+- After an answer, its cost in credits is shown when the server tells it (`credits_used` in `-o json`).
+- When an agent wants to create, change or pause an alert or automation, `laevitas ask` and `laevitas chat` show the request and ask yes or no; `laevitas chat approvals` shows all that wait. Nothing is approved by default, with `-o json` or without a terminal: there the request is returned with `how_to_answer`. This needs its own permission, which the sign-in page names; sign in again with `laevitas login` to get it.
+- `laevitas chat agents` and `laevitas chat list` show your agents and chats, also with `-o json`.
+- Ctrl+C during `laevitas ask` stops the answer on the server too, so it uses no more credits (error code `ASK_STOPPED`). A second Ctrl+C leaves at once.
+- A stream that breaks off is picked up where it stopped.
+
+### Changed
+
+- Without access to the assistant, `laevitas ask` says whether it is not offered here yet or whether signing in again helps.
+- `laevitas ask` has no time limit while the assistant is still at work; before, an answer was cut off after five minutes.
+- In a terminal, the time that has passed is shown below the steps, and the answer is laid out for its width: tables have straight columns, and one that is too wide becomes a block for each row. Charts and Desks cannot be drawn there, so the link to open them is shown.
+
+### Fixed
+
+- `laevitas ask` no longer drops spaces and line breaks between parts of an answer.
+- Joined emoji and Persian or Hindi words in an answer print correctly again.
+- Links with spaces are printed as one address, and ids in `-o json` contain readable text only.
+
 ## [0.15.3] — 2027-01-02
 
 ### Security

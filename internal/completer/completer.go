@@ -123,13 +123,19 @@ var commandTree = map[string][]subCmd{
 		{Name: "unset"},
 		{Name: "path"},
 	},
-	"watch": {},
-	"ask":   {},
+	"watch":   {},
+	"ask":     {},
+	"credits": {},
+	"chat": {
+		{Name: "agents"},
+		{Name: "approvals"},
+		{Name: "list"},
+	},
 }
 
 // topLevelCommands includes both tree commands and REPL built-ins.
 var topLevelCommands = []string{
-	"agent", "ask",
+	"agent", "ask", "chat", "credits",
 	"futures", "perps", "options", "spot", "predictions", "instruments", "analytics",
 	"ws", "wallet", "config", "watch", "version", "search",
 	"save", "run", "saves", "unsave",

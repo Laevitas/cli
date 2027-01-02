@@ -22,8 +22,10 @@ const (
 	// BrowserClientID is the public OAuth client ID for the browser WebAssembly terminal.
 	BrowserClientID = "laevitas-terminal"
 
-	// DefaultScope requests market-data reads, AI assistant asks, and refresh tokens.
-	DefaultScope = "read ask offline_access"
+	// DefaultScope requests market-data reads, AI assistant asks, answers to what the
+	// assistant asks permission for, and refresh tokens. NegotiateScope drops what the
+	// login server does not offer.
+	DefaultScope = "read ask approve offline_access"
 
 	// BrowserScope requests market-data reads and AI assistant asks for browser PKCE sessions.
 	BrowserScope = "read ask"
