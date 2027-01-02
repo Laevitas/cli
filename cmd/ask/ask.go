@@ -416,7 +416,7 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 		tok, err := oauth.RefreshAccessToken(ctx, oauthOrigin, httpClient, false)
 		if err == nil && tok != nil && strings.TrimSpace(tok.AccessToken) != "" {
 			if strings.TrimSpace(tok.Scope) != "" && !oauth.HasScope(tok.Scope, "ask") {
-				return nil, askUnavailableError(http.StatusForbidden)
+				return nil, missingAskScopeError(ctx, oauthOrigin)
 			}
 			return &userAuth{
 				accessToken:  tok.AccessToken,
@@ -476,6 +476,22 @@ func askUnavailableError(status int) *cmdutil.CLIError {
 		CodeStr:    cmdutil.ErrCodeAskUnavailable,
 		StatusCode: status,
 		Message:    askUnavailableMessage,
+	}
+}
+
+// missingAskScopeError explains a stored sign-in without the assistant permission.
+// A new sign-in helps only when the login server offers that permission; otherwise
+// the assistant itself is not available and the message must not send people in a loop.
+func missingAskScopeError(ctx context.Context, oauthOrigin string) *cmdutil.CLIError {
+	meta, err := oauth.Discover(ctx, oauthOrigin, nil)
+	if err != nil || !oauth.HasScope(strings.Join(meta.ScopesSupported, " "), "ask") {
+		return askUnavailableError(http.StatusForbidden)
+	}
+	return &cmdutil.CLIError{
+		CodeStr:    cmdutil.ErrCodeAskAuthRequired,
+		StatusCode: http.StatusForbidden,
+		Message:    "Your current sign-in does not include the assistant.",
+		Suggestion: "Run `laevitas login` again and choose \"Sign in with Laevitas\" (an API key does not include the assistant).",
 	}
 }
 
@@ -687,7 +703,7 @@ func (c *askClient) doRequest(ctx context.Context, method, path string, body any
 			return nil, askAuthRequiredError("OAuth session expired and automatic refresh failed.")
 		}
 		if strings.TrimSpace(updated.Scope) != "" && !oauth.HasScope(updated.Scope, "ask") {
-			return nil, askUnavailableError(http.StatusForbidden)
+			return nil, missingAskScopeError(ctx, c.auth.oauthOrigin)
 		}
 		c.auth.accessToken = updated.AccessToken
 		c.auth.refreshToken = updated.RefreshToken

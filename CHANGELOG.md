@@ -9,6 +9,10 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+### Fixed
+
+- `laevitas ask` says to run `laevitas login` again when the current sign-in does not include the assistant but a new one can (before: "The assistant isn't available on this account yet."). That message stays where the assistant is not available.
+
 ## [0.15.4] — 2027-01-02
 
 ### Fixed
