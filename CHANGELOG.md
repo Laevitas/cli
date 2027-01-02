@@ -9,6 +9,25 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+### Added
+
+- `laevitas chat`: a conversation with your agents that stays open. `/agent` chooses an agent, `/new` starts a new chat, `/chats` and `/open` go on with an earlier one, also one from the app.
+- `laevitas chat agents` and `laevitas chat list` show your agents and chats, also with `-o json`.
+- Ctrl+C during `laevitas ask` stops the answer on the server too, so it uses no more credits (error code `ASK_STOPPED`). A second Ctrl+C leaves at once.
+- A stream that breaks off is picked up where it stopped.
+
+### Changed
+
+- Without access to the assistant, `laevitas ask` says whether it is not offered here yet or whether signing in again helps.
+- `laevitas ask` has no time limit while the assistant is still at work; before, an answer was cut off after five minutes.
+- In a terminal, the time that has passed is shown below the steps, and the answer is laid out for its width: tables have straight columns, and one that is too wide becomes a block for each row. Charts and Desks cannot be drawn there, so the link to open them is shown.
+
+### Fixed
+
+- `laevitas ask` no longer drops spaces and line breaks between parts of an answer.
+- Joined emoji and Persian or Hindi words in an answer print correctly again.
+- Links with spaces are printed as one address, and ids in `-o json` contain readable text only.
+
 ## [0.15.3] — 2027-01-02
 
 ### Security

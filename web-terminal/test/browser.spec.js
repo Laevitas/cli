@@ -802,7 +802,7 @@ test('browser login negotiates scope without ask and laevitas ask fails cleanly 
 
   await page.fill('#command','ask "Where is BTC gamma flip?"');
   await page.press('#command','Enter');
-  await expect(page.locator('#output')).toContainText("The assistant isn't available on this account yet.",{timeout:45000});
+  await expect(page.locator('#output')).toContainText("The assistant is not available in the command line tool yet.",{timeout:45000});
   await expect(page.locator('#command')).toBeEnabled({timeout:45000});
 
   const outText=await page.locator('#output').textContent();

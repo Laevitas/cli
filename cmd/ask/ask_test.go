@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -668,11 +669,14 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 
 	t.Run("OAuth session without ask scope fails immediately without backend HTTP calls or login loop", func(t *testing.T) {
 		for _, tc := range []struct {
-			name  string
-			scope string
+			name    string
+			scope   string
+			offered string // by the login server
+			want    string
 		}{
-			{"native CLI prod scope", "read offline_access"},
-			{"browser terminal prod scope", "read"},
+			{"native CLI prod scope", "read offline_access", "", "The assistant is not available in the command line tool yet."},
+			{"browser terminal prod scope", "read", `"read"`, "The assistant is not available in the command line tool yet."},
+			{"signed in before the assistant was offered", "read offline_access", `"read","ask"`, "Your sign-in does not include the assistant yet."},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
@@ -681,6 +685,11 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 
 				backendHits := 0
 				backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/.well-known/oauth-authorization-server" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(w, `{"issuer":"http://%s","scopes_supported":[%s]}`, r.Host, tc.offered)
+						return
+					}
 					backendHits++
 					w.WriteHeader(http.StatusOK)
 				}))
@@ -706,12 +715,12 @@ func TestAskErrorCodesAuthPlanAndCredits(t *testing.T) {
 				if !errors.As(err, &cliErr) || cliErr.Code() != cmdutil.ErrCodeAskUnavailable || cliErr.StatusCode != http.StatusForbidden {
 					t.Fatalf("expected 403 ASK_UNAVAILABLE, got %v", err)
 				}
-				if cliErr.Message != "The assistant isn't available on this account yet." {
+				if cliErr.Message != tc.want {
 					t.Fatalf("unexpected message: %q", cliErr.Message)
 				}
-				combined := strings.ToLower(cliErr.Message + " " + cliErr.Suggestion)
-				if strings.Contains(combined, "log in again") || strings.Contains(combined, "laevitas login") {
-					t.Fatalf("missing ask scope error must not suggest logging in again: msg=%q suggestion=%q", cliErr.Message, cliErr.Suggestion)
+				helps := strings.Contains(tc.offered, "ask")
+				if strings.Contains(cliErr.Suggestion, "laevitas login") != helps {
+					t.Fatalf("signing in again must be suggested only when it helps: msg=%q suggestion=%q", cliErr.Message, cliErr.Suggestion)
 				}
 				if backendHits != 0 {
 					t.Fatalf("expected 0 backend HTTP calls when stored OAuth token lacks ask scope, got %d", backendHits)
@@ -895,7 +904,7 @@ func TestAskCleansServerTextAndLinks(t *testing.T) {
 	if got, want := stderr.String(), "· Reading Links: (BTC)...\n"; got != want {
 		t.Errorf("steps = %q, want %q", got, want)
 	}
-	want := "Funding is 0.01 % here from .\n\nLinks:\n  - https://app.laevitas.ch/desks/d1?panel=p1\n"
+	want := "Funding is 0.01 % here from .\n\nA terminal cannot draw charts. Open them here:\n  https://app.laevitas.ch/desks/d1?panel=p1\n"
 	if got := stdout.String(); got != want {
 		t.Errorf("answer = %q, want %q", got, want)
 	}
@@ -906,5 +915,42 @@ func TestAskCleansServerTextAndLinks(t *testing.T) {
 	_, err = Run(context.Background(), Options{Question: "q", SessionID: "refused", BackendURL: server.URL, Out: &stdout, ErrOut: &stderr})
 	if err == nil || err.Error() != "down" {
 		t.Errorf("error message = %q", err)
+	}
+}
+
+func TestAskKeepsBlankPiecesAndCleansIDs(t *testing.T) {
+	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
+	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, piece := range []string{"Hello", " ", "world.", `\n\n`, "- one", `\n`, "- two"} {
+			_, _ = fmt.Fprintf(w, "event: text.delta\ndata: {\"text\":\"%s\"}\n\n", piece)
+		}
+		_, _ = fmt.Fprint(w, "event: run.finished\ndata: {\"status\":\"done\"}\n\n")
+	}))
+	defer server.Close()
+	saveAskState(askLocalState{LastSessionID: "s1\u009b2J", AgentID: "a1\u202e", BackendURL: server.URL})
+
+	res, err := Run(context.Background(), Options{Question: "q", FollowUp: true, BackendURL: server.URL, JSONOutput: true, Out: io.Discard, ErrOut: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Answer != "Hello world.\n\n- one\n- two" {
+		t.Errorf("answer = %q", res.Answer)
+	}
+	if res.SessionID != "s1" || res.AgentID != "a1" {
+		t.Errorf("ids = %q, %q", res.SessionID, res.AgentID)
+	}
+}
+
+func TestAppLinkIsOneAddress(t *testing.T) {
+	for link, want := range map[string]string{
+		"/desks/d1?panel=p 1 https://other.example/": "https://app.laevitas.ch/desks/d1?panel=p%201%20https://other.example/",
+		"https://app.laevitas.ch/a b?q=é\u200dé#x y": "https://app.laevitas.ch/a%20b?q=%C3%A9%C3%A9#x%20y",
+		"/chats/s1?a=1&b=%20":                        "https://app.laevitas.ch/chats/s1?a=1&b=%20",
+	} {
+		if got := appLink("https://be.laevitas.ch", link); got != want {
+			t.Errorf("appLink(%q) = %q, want %q", link, got, want)
+		}
 	}
 }
