@@ -41,6 +41,10 @@ func newAssistant(t *testing.T) *assistant {
 			_, _ = fmt.Fprint(w, `{"sessions":[{"id":"s-old","agent_id":"a1","kind":"chat","channel":null,"title":"BTC\nfunding\u009b2J","last_activity_at":"2027-01-01T08:00:00.123456+00:00","status":"idle"}]}`)
 		case "GET /assistant/sessions/s-old/messages":
 			_, _ = fmt.Fprint(w, `{"messages":[{"role":"user","text":"Is funding high?"},{"role":"agent","text":"**No**, it is 0.01 %."}]}`)
+		case "GET /assistant/credits":
+			_, _ = fmt.Fprint(w, `{"enabled":true,"monthly_included":null,"free_starter_balance":100,"bought_balance":5000}`)
+		case "GET /assistant/runs/r1/credits":
+			_, _ = fmt.Fprint(w, `{"enabled":true,"run_id":"r1","credits":12,"settled":true}`)
 		case "POST /assistant/sessions a2":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = fmt.Fprint(w, `{"id":"s-new"}`)
@@ -68,6 +72,7 @@ func TestChat(t *testing.T) {
 		{"/agent 7", "You have no such agent.", ""},
 		{"/agent 2", "New chat with Vol desk.\n", ""},
 		{"hello", "Answer to hello\n", "POST /assistant/sessions/s-new/messages hello"},
+		{"/credits", "Free starter credits: 100 (assistant only)\nBought credits: 5,000 (assistant and API)\n", "GET /assistant/credits"},
 		{"/open 1", "/chats lists them", ""},
 		{"/chats", "  BTC funding\n", "GET /assistant/sessions?limit=20"},
 		{"/open 1", "You › Is funding high?\n**No**, it is 0.01 %.\n", "GET /assistant/sessions/s-old/messages"},
@@ -84,15 +89,17 @@ func TestChat(t *testing.T) {
 			t.Errorf("%q shows %q, want %q", step.line, out.String(), step.shows)
 		}
 		last := ""
-		if len(server.requests) > 0 {
-			last = server.requests[len(server.requests)-1]
+		for _, request := range server.requests {
+			if request != "GET /assistant/runs/r1/credits" {
+				last = request
+			}
 		}
 		if last != step.request {
 			t.Errorf("%q asks for %q, want %q", step.line, last, step.request)
 		}
 	}
-	if errOut.Len() > 0 {
-		t.Errorf("errors: %s", errOut.String())
+	if cost := "\nThis answer cost 12 credits.\n"; errOut.String() != cost+cost {
+		t.Errorf("beside the answers: %q", errOut.String())
 	}
 	for _, line := range []string{"/quit", "exit", "QUIT"} {
 		if chat.handle(ctx, line) {

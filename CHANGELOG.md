@@ -12,6 +12,8 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 ### Added
 
 - `laevitas chat`: a conversation with your agents that stays open. `/agent` chooses an agent, `/new` starts a new chat, `/chats` and `/open` go on with an earlier one, also one from the app.
+- `laevitas credits` shows your credits, what each kind pays for and whether API requests may use them: for the account you are signed in to, your API key and your wallet. Inside a chat: `/credits`.
+- After an answer, its cost in credits is shown when the server tells it (`credits_used` in `-o json`).
 - `laevitas chat agents` and `laevitas chat list` show your agents and chats, also with `-o json`.
 - Ctrl+C during `laevitas ask` stops the answer on the server too, so it uses no more credits (error code `ASK_STOPPED`). A second Ctrl+C leaves at once.
 - A stream that breaks off is picked up where it stopped.

@@ -253,7 +253,7 @@ interactive user sees what to do, while scripts using
 // ─── credits ────────────────────────────────────────────────────────────────
 
 var creditsCmd = &cobra.Command{
-	Use: "credits", Short: "Read your current prepaid credit balance without spending", Args: cobra.NoArgs,
+	Use: "credits", Short: "Read the credits of this wallet without spending (laevitas credits shows your account too)", Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := internalConfig.Load()
 		if err != nil {

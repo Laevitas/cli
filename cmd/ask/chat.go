@@ -31,6 +31,7 @@ const chatHelp = `Inside the chat:
   /agent     list your agents; /agent 2 starts a new chat with the second one
   /new       start a new chat
   /chats     list your latest chats; /open 3 goes on with the third one
+  /credits   show your credits
   /help      show this list
   /quit      leave`
 
@@ -280,6 +281,8 @@ func (c *conversation) handle(ctx context.Context, line string) bool {
 		err = c.chooseAgent(ctx, rest)
 	case "/chats":
 		err = c.listChats(ctx)
+	case "/credits":
+		err = c.showCredits(ctx)
 	case "/open":
 		err = c.openListed(ctx, rest)
 	default:
@@ -361,6 +364,19 @@ func (c *conversation) listChats(ctx context.Context) error {
 		c.print("%3d  %s  %s", i+1, when(chat.LastActivityAt), clip(chat.Title, 55))
 	}
 	c.print("Go on with one: /open and its number.")
+	return nil
+}
+
+func (c *conversation) showCredits(ctx context.Context) error {
+	client, err := connect(ctx, c.opts)
+	if err != nil {
+		return err
+	}
+	credits, err := client.credits(ctx)
+	if err != nil {
+		return err
+	}
+	c.print("%s", strings.Join(credits.lines(), "\n"))
 	return nil
 }
 

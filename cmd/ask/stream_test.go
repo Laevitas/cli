@@ -24,7 +24,13 @@ func askAgainst(t *testing.T, opts Options, handler http.HandlerFunc) (*AskResul
 	t.Helper()
 	t.Setenv("LAEVITAS_CONFIG_DIR", t.TempDir())
 	t.Setenv("LAEVITAS_ACCESS_TOKEN", "user-jwt")
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/credits") { // the cost of the answer: not told here
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		handler(w, r)
+	}))
 	defer server.Close()
 	var out bytes.Buffer
 	opts.Question, opts.SessionID, opts.BackendURL, opts.Out = "q", "s1", server.URL, &out

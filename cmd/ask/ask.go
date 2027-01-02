@@ -53,6 +53,8 @@ type AskResult struct {
 	Steps      []AskStep `json:"steps"`
 	PanelLinks []string  `json:"panel_links"`
 	Status     string    `json:"status"`
+	// CreditsUsed is missing when the server does not tell.
+	CreditsUsed *int64 `json:"credits_used,omitempty"`
 }
 
 // Options controls a single `laevitas ask` execution.
@@ -845,20 +847,12 @@ func oneLine(s string) string {
 
 // getList reads {key: [...]}, {"data": [...]} or a bare list into items.
 func (c *askClient) getList(ctx context.Context, path, key string, items any) error {
-	resp, err := c.doRequest(ctx, http.MethodGet, path, nil, jsonBody)
-	if err != nil {
+	var body json.RawMessage
+	if err := c.getJSON(ctx, path, &body); err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode == http.StatusNotFound {
-		return askUnavailableError(http.StatusNotFound)
-	}
-	if resp.StatusCode >= 400 {
-		return mapHTTPError(resp.StatusCode, body, resp.Header.Get("WWW-Authenticate"))
-	}
 	var wrapped map[string]json.RawMessage
-	if err == nil && json.Unmarshal(body, &wrapped) == nil {
+	if json.Unmarshal(body, &wrapped) == nil {
 		body = wrapped[key]
 		if body == nil {
 			body = wrapped["data"]
@@ -867,10 +861,7 @@ func (c *askClient) getList(ctx context.Context, path, key string, items any) er
 			return nil
 		}
 	}
-	if err == nil {
-		err = json.Unmarshal(body, items)
-	}
-	if err != nil {
+	if err := json.Unmarshal(body, items); err != nil {
 		return &cmdutil.CLIError{CodeStr: cmdutil.ErrCodeAskStreamError, Message: "The assistant sent a list that could not be read."}
 	}
 	return nil
@@ -996,7 +987,24 @@ func (c *askClient) createSession(ctx context.Context, agentID string, explicitA
 	return id, nil
 }
 
+// sendMessageAndStream prints the answer to a message and, where the server tells it, its cost.
 func (c *askClient) sendMessageAndStream(ctx context.Context, sessionID, agentID string, opts Options) (*AskResult, error) {
+	res, err := c.answer(ctx, sessionID, agentID, opts)
+	if err != nil || res.RunID == "" {
+		return res, err
+	}
+	res.CreditsUsed = c.answerCost(ctx, res.RunID)
+	if res.CreditsUsed != nil && !opts.JSONOutput {
+		unit := "credits"
+		if *res.CreditsUsed == 1 {
+			unit = "credit"
+		}
+		fmt.Fprintf(opts.ErrOut, "\nThis answer cost %s %s.\n", thousands(*res.CreditsUsed), unit)
+	}
+	return res, nil
+}
+
+func (c *askClient) answer(ctx context.Context, sessionID, agentID string, opts Options) (*AskResult, error) {
 	// Ids come from flags, a file or the server, and are printed again.
 	sessionID, agentID = termtext.Line(sessionID), termtext.Line(agentID)
 	idempotencyKey, err := newUUIDv4()

@@ -424,7 +424,7 @@ func commandIsReadOnly(path string) bool {
 		return false
 	case path == "update":
 		return false
-	case path == "login" || path == "logout" || path == "whoami":
+	case path == "login" || path == "logout" || path == "whoami" || path == "credits":
 		return false
 	case path == "ask" || strings.HasPrefix(path, "ask "):
 		return false
@@ -583,6 +583,12 @@ var commandIntents = map[string]commandIntentMeta{
 			"Which chat ID do I pass to laevitas ask --session?",
 		},
 	},
+	"credits": {
+		Intent: "Show the credits of the signed-in account, the API key or the wallet, and what each kind pays for",
+		Answers: []string{
+			"How many credits do I have left, and can they pay for API requests?",
+		},
+	},
 	"login": {
 		Intent: "Sign in to your Laevitas account via OAuth (browser PKCE or headless --device code flow) for REST data and laevitas ask",
 		Answers: []string{
@@ -607,7 +613,7 @@ func commandOutputModes(path string) []string {
 	if path == "chat" {
 		return []string{}
 	}
-	if path == "ask" || strings.HasPrefix(path, "chat ") || path == "login" || path == "logout" || path == "whoami" {
+	if path == "ask" || path == "credits" || strings.HasPrefix(path, "chat ") || path == "login" || path == "logout" || path == "whoami" {
 		return []string{"auto", "json"}
 	}
 	if strings.HasPrefix(path, "agent ") {
