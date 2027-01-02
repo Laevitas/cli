@@ -587,3 +587,65 @@ func TestAutomatic402HardCeilingAndPerProcessBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestPaymentThatIsNotConfirmedIsNotCalledFailed(t *testing.T) {
+	const origin = "https://apiv2.laevitas.ch"
+	const path = "/api/v1/futures/snapshot"
+	const text = "Your payment is being checked. Do not pay again. Payment reference for support: 0123456789abcdef"
+
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		wantCode string
+		wantMsg  string
+	}{
+		{"still being confirmed", http.StatusConflict, `{"error":"Payment not confirmed","message":"` + text + `"}`, ErrCodePaymentUnconfirmed, text},
+		{"without a text", http.StatusConflict, `{}`, ErrCodePaymentUnconfirmed, "Your payment is still being confirmed. Do not pay again."},
+		{"server error", http.StatusServiceUnavailable, `{"message":"` + text + `"}`, ErrCodePaymentRejected, "Request failed (HTTP 503): " + text},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payments := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("PAYMENT-SIGNATURE") != "" {
+					payments++
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				write402Challenge(t, w, map[string]any{
+					"x402Version": 2,
+					"resource":    map[string]any{"url": origin + path},
+					"accepts": []any{map[string]any{
+						"scheme":            "exact",
+						"network":           x402.NetworkBaseMainnet,
+						"asset":             x402.USDCBaseMainnet,
+						"amount":            "100000",
+						"payTo":             testX402PayTo,
+						"maxTimeoutSeconds": 60,
+						"extra":             map[string]any{"name": "USD Coin", "version": "2"},
+					}},
+				})
+			}))
+			defer server.Close()
+			c := newTestClientForOrigin(t, server, &config.Config{
+				BaseURL:   origin,
+				WalletKey: testX402WalletKey,
+				Auth:      config.AuthTypeX402,
+			})
+
+			_, err := c.Get(path, nil)
+
+			var payErr *PaymentError
+			if !errors.As(err, &payErr) {
+				t.Fatalf("expected *PaymentError, got %T: %v", err, err)
+			}
+			if payErr.Code() != tc.wantCode || payErr.Message != tc.wantMsg {
+				t.Fatalf("got %s %q, want %s %q", payErr.Code(), payErr.Message, tc.wantCode, tc.wantMsg)
+			}
+			if payments != 1 {
+				t.Fatalf("payments sent = %d, want 1", payments)
+			}
+		})
+	}
+}

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -157,6 +158,12 @@ func runWatch(args []string) error {
 
 				data, fetchErr := client.Get(endpoint, params)
 
+				// The next refresh would sign a new payment while this one is open.
+				if isUnconfirmedPayment(fetchErr) {
+					watchExit()
+					return fetchErr
+				}
+
 				// Render the screen
 				fmt.Print(wClearScreen)
 				watchPrintHeader(cmdLabel, intervalStr)
@@ -182,6 +189,11 @@ func runWatch(args []string) error {
 			}
 		}
 	}
+}
+
+func isUnconfirmedPayment(err error) bool {
+	var payErr *api.PaymentError
+	return errors.As(err, &payErr) && payErr.Code() == api.ErrCodePaymentUnconfirmed
 }
 
 // resolveWatchCommand walks the cobra command tree to find the API endpoint

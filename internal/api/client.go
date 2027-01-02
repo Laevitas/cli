@@ -239,6 +239,7 @@ const (
 	ErrCodeWalletNotConfigured = "WALLET_NOT_CONFIGURED" // 402 hit, no wallet key set
 	ErrCodeInsufficientBalance = "INSUFFICIENT_BALANCE"  // wallet exists, lacks USDC on Base
 	ErrCodePaymentRejected     = "PAYMENT_REJECTED"      // signed payment validated server-side and bounced
+	ErrCodePaymentUnconfirmed  = "PAYMENT_UNCONFIRMED"   // signed payment sent, still being confirmed; do not pay again
 )
 
 // APIError represents a structured error from the API.
@@ -289,7 +290,7 @@ func (e *APIError) IsRateLimit() bool {
 // HTTP status and any server-supplied detail.
 type PaymentError struct {
 	StatusCode  int
-	CodeStr     string // one of ErrCodeWalletNotConfigured / InsufficientBalance / PaymentRejected
+	CodeStr     string // one of ErrCodeWalletNotConfigured / InsufficientBalance / PaymentRejected / PaymentUnconfirmed
 	Message     string
 	Endpoint    string
 	WalletAddr  string // optional, included in envelope when known
@@ -1063,9 +1064,13 @@ func (c *Client) handlePaymentRequired(method, fullURL string, resp *http.Respon
 
 	// Payment was signed but server rejected it — build a helpful error
 	msg := c.buildPaymentErrorMessage(retryResp.StatusCode, retryBody, walletAddr)
+	code := ErrCodePaymentRejected
+	if retryResp.StatusCode == http.StatusConflict {
+		code = ErrCodePaymentUnconfirmed
+	}
 	return nil, &PaymentError{
 		StatusCode:  retryResp.StatusCode,
-		CodeStr:     ErrCodePaymentRejected,
+		CodeStr:     code,
 		Message:     msg,
 		Endpoint:    path,
 		WalletAddr:  walletAddr,
@@ -1111,7 +1116,15 @@ func (c *Client) buildPaymentErrorMessage(statusCode int, body []byte, walletAdd
 		return msg
 	case http.StatusForbidden:
 		return fmt.Sprintf("Payment forbidden: %s\n  The server rejected the payment signature.", serverMsg)
+	case http.StatusConflict:
+		if serverMsg != "" {
+			return serverMsg
+		}
+		return "Your payment is still being confirmed. Do not pay again."
 	default:
+		if statusCode >= http.StatusInternalServerError && serverMsg != "" {
+			return fmt.Sprintf("Request failed (HTTP %d): %s", statusCode, serverMsg)
+		}
 		if serverMsg != "" {
 			return fmt.Sprintf("Payment failed (HTTP %d): %s", statusCode, serverMsg)
 		}

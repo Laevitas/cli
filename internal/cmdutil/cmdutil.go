@@ -1181,7 +1181,13 @@ func suggestionForPaymentError(e *api.PaymentError) string {
 		return "Run `laevitas wallet init --generate`, `laevitas wallet set-key 0x<hex>`, or set LAEVITAS_API_KEY."
 	case api.ErrCodeInsufficientBalance:
 		return "Fund the configured wallet with USDC on Base mainnet, or use `laevitas agent balance` to check prepaid credits."
+	case api.ErrCodePaymentUnconfirmed:
+		return ""
 	default:
+		// A server error does not say what happened to the payment.
+		if e.StatusCode >= 500 {
+			return ""
+		}
 		return "Run `laevitas agent balance` to inspect credits or `laevitas agent quote` to purchase more."
 	}
 }
