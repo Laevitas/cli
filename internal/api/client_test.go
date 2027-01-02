@@ -4,11 +4,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/laevitas/cli/internal/config"
 	"github.com/laevitas/cli/internal/x402"
@@ -23,6 +26,10 @@ const testX402PayTo = "0x0000000000000000000000000000000000000002"
 type rewriteOriginTransport struct {
 	target *url.URL
 	base   http.RoundTripper
+}
+
+func (rt *rewriteOriginTransport) CloseIdleConnections() {
+	rt.base.(*http.Transport).CloseIdleConnections()
 }
 
 func (rt *rewriteOriginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -585,5 +592,145 @@ func TestAutomatic402HardCeilingAndPerProcessBudget(t *testing.T) {
 		if !strings.Contains(err.Error(), "$0.50") || !strings.Contains(err.Error(), "$0.60") || !strings.Contains(err.Error(), "$1.00") || !strings.Contains(err.Error(), "no payment was signed") {
 			t.Errorf("unexpected budget refusal message: %v", err)
 		}
+	})
+}
+
+func TestPaymentThatIsNotConfirmedIsNotCalledFailed(t *testing.T) {
+	const origin = "https://apiv2.laevitas.ch"
+	const path = "/api/v1/futures/snapshot"
+	const text = "Your payment is being checked. Do not pay again. Payment reference for support: 0123456789abcdef"
+
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		wantCode string
+		wantMsg  string
+	}{
+		{"still being confirmed", http.StatusConflict, `{"error":"Payment not confirmed","message":"` + text + `"}`, ErrCodePaymentUnconfirmed, text},
+		{"without a text", http.StatusConflict, `{}`, ErrCodePaymentUnconfirmed, "Your payment is still being confirmed. Do not pay again."},
+		{"server error", http.StatusServiceUnavailable, `{"message":"` + text + `"}`, ErrCodePaymentUnconfirmed, "Request failed (HTTP 503): " + text + "\n  Check your wallet before you pay again."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payments := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("PAYMENT-SIGNATURE") != "" {
+					payments++
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				writeBaseUSDCChallenge(t, w, origin+path)
+			}))
+			defer server.Close()
+			c := newTestClientForOrigin(t, server, &config.Config{
+				BaseURL:   origin,
+				WalletKey: testX402WalletKey,
+				Auth:      config.AuthTypeX402,
+			})
+
+			_, err := c.Get(path, nil)
+
+			var payErr *PaymentError
+			if !errors.As(err, &payErr) {
+				t.Fatalf("expected *PaymentError, got %T: %v", err, err)
+			}
+			if payErr.Code() != tc.wantCode || payErr.Message != tc.wantMsg {
+				t.Fatalf("got %s %q, want %s %q", payErr.Code(), payErr.Message, tc.wantCode, tc.wantMsg)
+			}
+			if payments != 1 {
+				t.Fatalf("payments sent = %d, want 1", payments)
+			}
+		})
+	}
+}
+
+func TestPaymentWhoseAnswerIsLostIsNotConfirmed(t *testing.T) {
+	const origin = "https://apiv2.laevitas.ch"
+	const path = "/api/v1/futures/snapshot"
+
+	for name, answer := range map[string]http.HandlerFunc{
+		"the connection drops": func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+		},
+		"the answer cannot be read": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			_, _ = w.Write([]byte(`{"data":[`))
+		},
+		"the answer times out": func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		},
+		"a proxy answers instead": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html>Bad gateway</html>"))
+		},
+	} {
+		for _, paid := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, paid=%v", name, paid), func(t *testing.T) {
+				var payments atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("PAYMENT-SIGNATURE") != "" {
+						payments.Add(1)
+						answer(w, r)
+						return
+					}
+					if !paid {
+						answer(w, r)
+						return
+					}
+					writeBaseUSDCChallenge(t, w, origin+path)
+				}))
+				defer server.Close()
+				c := newTestClientForOrigin(t, server, &config.Config{
+					BaseURL:   origin,
+					WalletKey: testX402WalletKey,
+					Auth:      config.AuthTypeX402,
+				})
+				c.httpClient.Timeout = 500 * time.Millisecond
+
+				_, err := c.Get(path, nil)
+
+				var payErr *PaymentError
+				isPayment := errors.As(err, &payErr)
+				if !paid {
+					if err == nil || isPayment {
+						t.Fatalf("a request without a payment must fail as before, got %T: %v", err, err)
+					}
+					return
+				}
+				if !isPayment || payErr.Code() != ErrCodePaymentUnconfirmed {
+					t.Fatalf("expected an unconfirmed payment, got %T: %v", err, err)
+				}
+				if !strings.Contains(payErr.Message, "Do not pay again") || strings.Contains(payErr.Message, "<html>") {
+					t.Fatalf("message = %q", payErr.Message)
+				}
+				if payments.Load() != 1 {
+					t.Fatalf("payments sent = %d, want 1", payments.Load())
+				}
+			})
+		}
+	}
+}
+
+func writeBaseUSDCChallenge(t *testing.T, w http.ResponseWriter, resource string) {
+	t.Helper()
+	write402Challenge(t, w, map[string]any{
+		"x402Version": 2,
+		"resource":    map[string]any{"url": resource},
+		"accepts": []any{map[string]any{
+			"scheme":            "exact",
+			"network":           x402.NetworkBaseMainnet,
+			"asset":             x402.USDCBaseMainnet,
+			"amount":            "100000",
+			"payTo":             testX402PayTo,
+			"maxTimeoutSeconds": 60,
+			"extra":             map[string]any{"name": "USD Coin", "version": "2"},
+		}},
 	})
 }

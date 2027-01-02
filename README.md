@@ -393,7 +393,7 @@ REST commands using `-o json` are wrapped in a stable envelope so agents can par
 }
 ```
 
-**Stable error codes for branching:** `AUTH_INVALID`, `AUTH_FORBIDDEN`, `RATE_LIMITED`, `PAYMENT_REQUIRED`, `WALLET_NOT_CONFIGURED`, `INSUFFICIENT_BALANCE`, `PAYMENT_REJECTED`, `BAD_REQUEST`, `NOT_FOUND`, `SERVER_ERROR`, `NETWORK_ERROR`, `UNKNOWN_ERROR`. Use `.error.code` rather than `.error.message` (which is human-readable and may change).
+**Stable error codes for branching:** `AUTH_INVALID`, `AUTH_FORBIDDEN`, `RATE_LIMITED`, `PAYMENT_REQUIRED`, `WALLET_NOT_CONFIGURED`, `INSUFFICIENT_BALANCE`, `PAYMENT_REJECTED`, `PAYMENT_UNCONFIRMED`, `BAD_REQUEST`, `NOT_FOUND`, `SERVER_ERROR`, `NETWORK_ERROR`, `UNKNOWN_ERROR`. Use `.error.code` rather than `.error.message` (which is human-readable and may change).
 
 `-o table` and `-o csv` are not enveloped — they format `.data` directly. The envelope is JSON-only.
 
