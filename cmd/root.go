@@ -167,6 +167,7 @@ var versionCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(agent.Cmd)
 	rootCmd.AddCommand(ask.Cmd)
+	rootCmd.AddCommand(ask.CreditsCmd)
 	rootCmd.AddCommand(loginCmd)
 	rootCmd.AddCommand(logoutCmd)
 	rootCmd.AddCommand(whoamiCmd)

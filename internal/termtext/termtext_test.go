@@ -16,6 +16,10 @@ func TestClean(t *testing.T) {
 		"bell and backspace":    {"ab\x07\x08\x7fc", "abc"},
 		"carriage return":       {"good\rbad\r\nnext", "goodbad\nnext"},
 		"direction override":    {"a\u202eb\u2066c\u200bd\ufeff", "abcd"},
+		"joined emoji":          {"👨\u200d👩\u200d👧 ❤\ufe0f\u200d🔥", "👨\u200d👩\u200d👧 ❤\ufe0f\u200d🔥"},
+		"joined words":          {"می\u200cخواهم क्\u200dष", "می\u200cخواهم क्\u200dष"},
+		"joiner beside ASCII":   {"a\u200db\u200cé é\u200d \u200d", "abé é "},
+		"joiners in a row":      {"é\u200d\u200dé", "éé"},
 		"kept":                  {"Δ −0,5 %\t✓ 日本\n| a | b |", "Δ −0,5 %\t✓ 日本\n| a | b |"},
 	}
 	for name, c := range cases {
@@ -28,7 +32,7 @@ func TestClean(t *testing.T) {
 }
 
 func TestLine(t *testing.T) {
-	if got := Line(" a\n\x1b[1mb\x1b[0m\t c "); got != "a b c" {
+	if got := Line(" a\n\x1b[1mb\x1b[0m\t c é\u200dé "); got != "a b c éé" {
 		t.Fatalf("Line = %q", got)
 	}
 }
