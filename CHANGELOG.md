@@ -9,6 +9,16 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+### Added
+
+- Ctrl+C during `laevitas ask` stops the answer on the server too, so it uses no more credits (error code `ASK_STOPPED`). A second Ctrl+C leaves at once.
+- A stream that breaks off is picked up where it stopped.
+
+### Changed
+
+- `laevitas ask` has no time limit while the assistant is still at work; before, an answer was cut off after five minutes.
+- In a terminal, the time that has passed is shown below the steps, and the answer is laid out for its width: tables have straight columns, and one that is too wide becomes a block for each row. Charts and Desks cannot be drawn there, so the link to open them is shown.
+
 ### Fixed
 
 - `laevitas ask` no longer drops spaces and line breaks between parts of an answer.

@@ -896,7 +896,7 @@ func TestAskCleansServerTextAndLinks(t *testing.T) {
 	if got, want := stderr.String(), "· Reading Links: (BTC)...\n"; got != want {
 		t.Errorf("steps = %q, want %q", got, want)
 	}
-	want := "Funding is 0.01 % here from .\n\nLinks:\n  - https://app.laevitas.ch/desks/d1?panel=p1\n"
+	want := "Funding is 0.01 % here from .\n\nA terminal cannot draw charts. Open them here:\n  https://app.laevitas.ch/desks/d1?panel=p1\n"
 	if got := stdout.String(); got != want {
 		t.Errorf("answer = %q, want %q", got, want)
 	}

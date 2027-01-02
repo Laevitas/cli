@@ -22,6 +22,7 @@ const (
 	ErrCodeAskPlanRequired     = "ASK_PLAN_REQUIRED"
 	ErrCodeAskCreditsExhausted = "ASK_CREDITS_EXHAUSTED"
 	ErrCodeAskStreamError      = "ASK_STREAM_ERROR"
+	ErrCodeAskStopped          = "ASK_STOPPED"
 )
 
 // CLIError represents a structured client-side or command-level error with a
