@@ -9,6 +9,8 @@ Versions ≤ 0.4.0 are recorded in git tag annotations only; this file starts at
 
 ## [Unreleased]
 
+## [0.15.4] — 2027-01-02
+
 ### Fixed
 
 - A payment that is still being confirmed is no longer called failed. The message says so and carries the payment reference, `-o json` uses the new code `PAYMENT_UNCONFIRMED` and does not suggest buying more credits.
