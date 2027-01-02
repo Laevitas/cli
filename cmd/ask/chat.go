@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
@@ -31,6 +32,7 @@ const chatHelp = `Inside the chat:
   /agent     list your agents; /agent 2 starts a new chat with the second one
   /new       start a new chat
   /chats     list your latest chats; /open 3 goes on with the third one
+  /approvals answer what your agents ask permission for
   /credits   show your credits
   /help      show this list
   /quit      leave`
@@ -54,11 +56,14 @@ Ctrl+C stops the answer, also on the server. Ctrl+C at the prompt leaves.
 ` + chatHelp + `
 
 The chats are those of the app: you can go on here with one you began there.
+When an agent wants to create or change an alert or automation, you are asked
+here. Nothing is done before you type yes.
 A terminal cannot draw charts or Desks; you get a link that opens them.`,
 	Example: `  laevitas chat
   laevitas chat --session <chat_id>
   laevitas chat agents
-  laevitas chat list -o json`,
+  laevitas chat list -o json
+  laevitas chat approvals`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		if err := cmdutil.RequireTTY("`laevitas chat`", `Ask one question instead: laevitas ask "What is BTC perp funding right now?" -o json`); err != nil {
@@ -128,8 +133,47 @@ var chatListCmd = &cobra.Command{
 	},
 }
 
+var chatApprovalsCmd = &cobra.Command{
+	Use:   "approvals",
+	Short: "Answer what your agents ask permission for",
+	Long: `Show the alerts and automations your agents want to create or change, and answer
+yes or no to each. Without a terminal or with -o json they are only listed:
+nothing is ever approved without a person.
+
+Removing something, and any other request, is answered in the app.`,
+	Example: "  laevitas chat approvals\n  laevitas chat approvals -o json",
+	Args:    cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		opts := chatOptions(cmd)
+		client, err := connect(cmd.Context(), opts)
+		if err != nil {
+			return err
+		}
+		approvals, err := client.approvals(cmd.Context())
+		if err != nil {
+			return err
+		}
+		if cmdutil.MustPrinter().Format == output.FormatJSON {
+			if approvals == nil {
+				approvals = []Approval{}
+			}
+			return writeJSON(cmd.OutOrStdout(), "laevitas chat approvals", map[string]any{"approvals": approvals})
+		}
+		if len(approvals) == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "Nothing waits for your answer.")
+			return nil
+		}
+		opts.Width = output.TerminalWidth()
+		if cmdutil.RequireTTY("approvals", "") == nil {
+			opts.Confirm = keyboard(cmd.OutOrStdout())
+		}
+		client.askForEach(cmd.Context(), approvals, opts)
+		return nil
+	},
+}
+
 func init() {
-	ChatCmd.AddCommand(chatAgentsCmd, chatListCmd)
+	ChatCmd.AddCommand(chatAgentsCmd, chatListCmd, chatApprovalsCmd)
 	ChatCmd.PersistentFlags().StringVar(&chatFlags.BackendURL, "backend-url", "", "Override backend URL (default https://be.laevitas.ch or LAEVITAS_BACKEND_URL)")
 	ChatCmd.Flags().StringVar(&chatFlags.AgentID, "agent", "", "ID or name of the agent to chat with (defaults to your default agent)")
 	ChatCmd.Flags().StringVar(&chatFlags.SessionID, "session", "", "ID of an earlier chat to go on with")
@@ -188,6 +232,11 @@ func runChat(ctx context.Context, opts Options) error {
 		return fmt.Errorf("opening the chat prompt: %w", err)
 	}
 	defer prompt.Close()
+	chat.opts.Confirm = func(question string) (string, error) {
+		defer prompt.SetPrompt(prompt.Config.Prompt)
+		prompt.SetPrompt(question)
+		return prompt.Readline()
+	}
 
 	for {
 		line, err := prompt.Readline()
@@ -281,6 +330,8 @@ func (c *conversation) handle(ctx context.Context, line string) bool {
 		err = c.chooseAgent(ctx, rest)
 	case "/chats":
 		err = c.listChats(ctx)
+	case "/approvals":
+		err = c.answerApprovals(ctx)
 	case "/credits":
 		err = c.showCredits(ctx)
 	case "/open":
@@ -380,6 +431,25 @@ func (c *conversation) showCredits(ctx context.Context) error {
 	return nil
 }
 
+func (c *conversation) answerApprovals(ctx context.Context) error {
+	client, err := connect(ctx, c.opts)
+	if err != nil {
+		return err
+	}
+	approvals, err := client.approvals(ctx)
+	if err != nil {
+		return err
+	}
+	if len(approvals) == 0 {
+		c.print("Nothing waits for your answer.")
+		return nil
+	}
+	opts := c.opts
+	opts.Width = output.TerminalWidth()
+	client.askForEach(ctx, approvals, opts)
+	return nil
+}
+
 func (c *conversation) openListed(ctx context.Context, choice string) error {
 	n, err := strconv.Atoi(choice)
 	if err != nil || n < 1 || n > len(c.listed) {
@@ -434,6 +504,7 @@ func (c *conversation) open(ctx context.Context, client *askClient, chat Chat) e
 // say sends a message and prints the answer.
 func (c *conversation) say(ctx context.Context, text string) error {
 	stop, release := StopOnInterrupt()
+	release = sync.OnceFunc(release)
 	defer release()
 	// A fresh client for each message: a chat may stay open longer than a sign-in lasts.
 	client, err := connect(ctx, c.opts)
@@ -447,6 +518,12 @@ func (c *conversation) say(ctx context.Context, text string) error {
 	}
 	opts := c.opts
 	opts.Question, opts.Stop, opts.Width = text, stop, output.TerminalWidth()
+	if confirm := opts.Confirm; confirm != nil {
+		opts.Confirm = func(question string) (string, error) {
+			release()
+			return confirm(question)
+		}
+	}
 	res, err := client.sendMessageAndStream(ctx, c.sessionID, c.agent.ID, opts)
 	if err != nil {
 		return err

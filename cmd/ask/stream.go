@@ -71,6 +71,7 @@ type turn struct {
 	refused   error // the server's own "no": trying again would not help
 	deskMade  bool
 	deskURL   string
+	requests  []map[string]any // what the agent wants to do once the user says yes
 
 	mu      sync.Mutex // guards what the stopping goroutine shares
 	runID   string     // the answer under way, "" before and after
@@ -257,6 +258,8 @@ func (t *turn) handle(ctx context.Context, name, data string) error {
 			label, _ := SanitizeStep(strField(obj, "name"), strField(obj, "label"), "")
 			t.res.Steps = append(t.res.Steps, AskStep{Label: label, Status: status})
 		}
+	case "approval.required":
+		t.requests = append(t.requests, obj)
 	case "dashboard.ops":
 		t.deskMade = true
 		t.addLinks(obj)

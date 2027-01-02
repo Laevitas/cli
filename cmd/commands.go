@@ -577,6 +577,12 @@ var commandIntents = map[string]commandIntentMeta{
 			"Which agent ID do I pass to laevitas ask --agent?",
 		},
 	},
+	"chat approvals": {
+		Intent: "Show the alerts and automations that Laevitas agents ask permission for; only a person at a terminal can answer",
+		Answers: []string{
+			"Does one of my agents wait for my yes or no?",
+		},
+	},
 	"chat list": {
 		Intent: "List the chats of the signed-in Laevitas account, the latest first",
 		Answers: []string{

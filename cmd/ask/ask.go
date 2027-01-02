@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -53,6 +54,8 @@ type AskResult struct {
 	Steps      []AskStep `json:"steps"`
 	PanelLinks []string  `json:"panel_links"`
 	Status     string    `json:"status"`
+	// Approvals wait for the user's yes or no. Nothing of them is done yet.
+	Approvals []Approval `json:"approvals,omitempty"`
 	// CreditsUsed is missing when the server does not tell.
 	CreditsUsed *int64 `json:"credits_used,omitempty"`
 }
@@ -69,9 +72,11 @@ type Options struct {
 	Width       int             // of the terminal; 0 prints the answer's Markdown as it is
 	Live        bool            // ErrOut is a terminal that can show the running time
 	Stop        <-chan struct{} // closed when the user wants the answer stopped
-	HTTPClient  *http.Client
-	Out         io.Writer
-	ErrOut      io.Writer
+	// Confirm asks the person at the keyboard. nil: nobody is there, so nothing is approved.
+	Confirm    func(prompt string) (string, error)
+	HTTPClient *http.Client
+	Out        io.Writer
+	ErrOut     io.Writer
 }
 
 type storedSession struct {
@@ -108,6 +113,10 @@ Authentication uses your unified Laevitas OAuth login (` + "`laevitas login`" + 
 LAEVITAS_ACCESS_TOKEN or legacy ~/.config/laevitas/session.json. API keys and
 internal service tokens are never used by this command.
 
+When the agent wants to create or change an alert or automation, it asks you first.
+Without a terminal or with -o json nothing is approved: the request is returned
+with how to answer it.
+
 Use --follow-up to continue your most recent CLI conversation, or --session to
 target a specific conversation ID. Pass -o json for a structured envelope.`,
 	Example: `  laevitas ask "What is BTC 30d ATM IV vs realized vol on Deribit?"
@@ -128,7 +137,16 @@ target a specific conversation ID. Pass -o json for a structured envelope.`,
 		backendURL := resolveBackendURL(askFlags.BackendURL)
 		printer := cmdutil.MustPrinter()
 		stop, release := StopOnInterrupt()
+		release = sync.OnceFunc(release)
 		defer release()
+		var confirm func(string) (string, error)
+		if printer.Format != output.FormatJSON && cmdutil.RequireTTY("approvals", "") == nil {
+			typed := keyboard(cmd.OutOrStdout())
+			confirm = func(prompt string) (string, error) {
+				release() // here Ctrl+C leaves; the request goes on waiting
+				return typed(prompt)
+			}
+		}
 
 		res, err := Run(cmd.Context(), Options{
 			Question:   question,
@@ -140,6 +158,7 @@ target a specific conversation ID. Pass -o json for a structured envelope.`,
 			Width:      output.TerminalWidth(),
 			Live:       printer.Format != output.FormatJSON && term.IsTerminal(int(os.Stderr.Fd())),
 			Stop:       stop,
+			Confirm:    confirm,
 			Out:        cmd.OutOrStdout(),
 			ErrOut:     cmd.ErrOrStderr(),
 		})
@@ -323,6 +342,7 @@ type userAuth struct {
 	refreshToken string
 	fromEnv      bool
 	fromOAuth    bool
+	scope        string // what the sign-in may do, "" when not known
 	oauthOrigin  string
 	refreshed    bool
 }
@@ -444,6 +464,7 @@ func resolveAccessToken(ctx context.Context, httpClient *http.Client, oauthOrigi
 				accessToken:  tok.AccessToken,
 				refreshToken: tok.RefreshToken,
 				fromOAuth:    true,
+				scope:        tok.Scope,
 				oauthOrigin:  tok.Origin,
 			}, nil
 		}
@@ -507,11 +528,16 @@ func missingAskScopeError(ctx context.Context, oauthOrigin string, httpClient *h
 	err := askUnavailableError(http.StatusForbidden)
 	err.Message = "The assistant is not available in the command line tool yet."
 	err.Suggestion = "Use it in the app: " + appOrigin
-	if meta, _ := oauth.Discover(ctx, oauthOrigin, httpClient); meta != nil && slices.Contains(meta.ScopesSupported, "ask") {
+	if offersScope(ctx, oauthOrigin, httpClient, "ask") {
 		err.Message = "Your sign-in does not include the assistant yet."
 		err.Suggestion = "Sign in again with `laevitas login`."
 	}
 	return err
+}
+
+func offersScope(ctx context.Context, oauthOrigin string, httpClient *http.Client, scope string) bool {
+	meta, _ := oauth.Discover(ctx, oauthOrigin, httpClient)
+	return meta != nil && slices.Contains(meta.ScopesSupported, scope)
 }
 
 func askAuthRequiredError(msg string) *cmdutil.CLIError {
@@ -990,8 +1016,14 @@ func (c *askClient) createSession(ctx context.Context, agentID string, explicitA
 // sendMessageAndStream prints the answer to a message and, where the server tells it, its cost.
 func (c *askClient) sendMessageAndStream(ctx context.Context, sessionID, agentID string, opts Options) (*AskResult, error) {
 	res, err := c.answer(ctx, sessionID, agentID, opts)
-	if err != nil || res.RunID == "" {
-		return res, err
+	if err != nil {
+		return nil, err
+	}
+	if !opts.JSONOutput {
+		defer func() { c.askForEach(ctx, res.Approvals, opts) }()
+	}
+	if res.RunID == "" {
+		return res, nil
 	}
 	res.CreditsUsed = c.answerCost(ctx, res.RunID)
 	if res.CreditsUsed != nil && !opts.JSONOutput {
@@ -1052,6 +1084,7 @@ func (c *askClient) answer(ctx context.Context, sessionID, agentID string, opts 
 		return nil, err
 	}
 	t.showLinks()
+	t.res.Approvals = c.waiting(ctx, sessionID, t.requests)
 	return t.res, nil
 }
 

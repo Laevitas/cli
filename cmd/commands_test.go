@@ -64,6 +64,7 @@ func TestCommandManifestReadOnlyExcludesMutatingAndInteractive(t *testing.T) {
 		"ask",
 		"chat",
 		"chat agents",
+		"chat approvals",
 		"chat list",
 		"credits",
 		// Non-leaf parent group commands must also be excluded from --read-only.

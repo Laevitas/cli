@@ -1758,6 +1758,12 @@ func TestNegotiateScopeAndHasScope(t *testing.T) {
 			want:      "read ask offline_access",
 		},
 		{
+			name:      "the permission to approve is requested once the server offers it",
+			def:       DefaultScope,
+			supported: []string{"read", "mcp:tools", "ask", "approve", "offline_access"},
+			want:      "read ask approve offline_access",
+		},
+		{
 			name:      "prod scopes_supported omits ask for browser terminal",
 			def:       BrowserScope,
 			supported: []string{"read", "mcp:tools", "offline_access"},

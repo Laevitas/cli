@@ -128,6 +128,7 @@ var commandTree = map[string][]subCmd{
 	"credits": {},
 	"chat": {
 		{Name: "agents"},
+		{Name: "approvals"},
 		{Name: "list"},
 	},
 }
